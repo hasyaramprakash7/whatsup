@@ -63,6 +63,9 @@ export class BusinessHub extends DurableObject {
         url: `/#/inbox/${message.phone}`, tag: `chat-${message.phone}`,
       }, lead?.assignedTo || null);
     }
+    if (event === 'alert' && data?.phone && data.kind === 'reminder') {
+      return this.notify(tenantId, 'booking', { title: `⏰ Follow up · ${name(data, data.phone)}`, body: String(data.details || '').slice(0, 180), url: `/#/inbox/${data.phone}`, tag: `reminder-${data.phone}` }, data.assignedTo || null);
+    }
     if (event === 'alert' && data?.phone) {
       const booking = data.kind === 'booking';
       return this.notify(tenantId, booking ? 'booking' : 'handoff', {

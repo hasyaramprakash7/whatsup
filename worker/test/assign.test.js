@@ -160,3 +160,20 @@ test('team changes reach dashboards live: owners see all; an agent hears only ab
   assert.equal(agentFrame('team:update', removed, 'priya'), null, 'other agents are not told about the team');
   assert.equal(JSON.parse(agentFrame('team:update', { action: 'available', memberId: 'priya', available: false }, 'priya')).data.available, false);
 });
+
+test('schedule: bookings + reminders by date; an agent sees only theirs; a due reminder goes out once', async () => {
+  const { scheduleBetween, setFollowUp, dueReminders } = await import('../src/lib/schedule.js');
+  const { db, env, lead } = setup();
+  lead('911'); lead('912'); lead('913');
+  await setAssignee(env, 't1', '911', 'ravi'); await setAssignee(env, 't1', '912', 'priya');
+  db.exec("UPDATE leads SET booked_at = '2026-12-03T05:30:00.000Z' WHERE phone = '912'");
+  await setFollowUp(env, 't1', '911', '2026-12-03T09:00:00.000Z', 'Call about price');
+  await setFollowUp(env, 't1', '913', '2026-12-10T09:00:00.000Z');
+  const all = await scheduleBetween(env, 't1', '2026-12-01T00:00:00.000Z', '2026-12-31T00:00:00.000Z');
+  assert.deepEqual(all.map((x) => [x.kind, x.lead.phone]), [['booking', '912'], ['reminder', '911'], ['reminder', '913']]);
+  assert.deepEqual((await scheduleBetween(env, 't1', '2026-12-01T00:00:00.000Z', '2026-12-31T00:00:00.000Z', { only: 'ravi' })).map((x) => x.lead.phone), ['911']);
+  assert.deepEqual((await scheduleBetween(env, 't1', '2026-12-01T00:00:00.000Z', '2026-12-31T00:00:00.000Z', { person: 'none' })).map((x) => x.lead.phone), ['913']);
+  const due = await dueReminders(env, new Date('2026-12-03T09:05:00.000Z'));
+  assert.deepEqual(due.map((l) => [l.phone, l.followUpNote, l.assignedTo]), [['911', 'Call about price', 'ravi']]);
+  assert.equal((await dueReminders(env, new Date('2026-12-03T09:15:00.000Z'))).length, 0, 'only once');
+});

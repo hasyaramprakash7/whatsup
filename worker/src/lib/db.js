@@ -62,6 +62,7 @@ const LEAD_COLS = {
   lastMessageSentBy: 'last_message_sent_by', lastInboundAt: 'last_inbound_at', unreadCount: 'unread_count', botPaused: 'bot_paused',
   language: 'language', campaignId: 'campaign_id', reachStatus: 'reach_status', cappedUntil: 'capped_until',
   assignedTo: 'assigned_to', assignedAt: 'assigned_at',
+  followUpAt: 'follow_up_at', followUpNote: 'follow_up_note',
 };
 const leadValue = (k, v) => (k === 'data' ? JSON.stringify(v || {}) : k === 'botPaused' ? (v ? 1 : 0) : v instanceof Date ? v.toISOString() : v ?? null);
 

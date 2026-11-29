@@ -961,6 +961,11 @@
   function onLiveAlert(a) {
     if (!a?.phone || state.push?.on) return; // phone notifications on: the system notification is the alert
     const who = a.name || fmtPhone(a.phone);
+    if (a.kind === 'reminder') {
+      chime();
+      toast(`⏰ Follow up · ${who}`, a.details || '', { kind: 'warn', timeout: 15000, onClick: () => { location.hash = `#/inbox/${a.phone}`; } });
+      return;
+    }
     const booking = a.kind === 'booking';
     chime();
     toast(booking ? `New booking · ${who}` : `${who} needs a person`, a.details || '', {
@@ -993,6 +998,7 @@
     if (state.route.page === 'inbox' && state.inbox) loadChats(true);
     if (state.route.page === 'leads') refreshLeads();
     if (state.route.page === 'overview') refreshOverview();
+    if (state.route.page === 'schedule') refreshSchedule();
     loadTeam();
   }
   /**
@@ -1034,6 +1040,7 @@
     if (state.route.page === 'overview') refreshOverview();
     if (state.route.page === 'leads') refreshLeads();
     if (state.route.page === 'confirmed') refreshConfirmed();
+    if (state.route.page === 'schedule') refreshSchedule();
   }
 
   // ============================================================
@@ -1045,6 +1052,7 @@
     leads: { title: 'Leads', icon: 'users', render: renderLeads },
     confirmed: { title: 'Confirmed', icon: 'check', render: renderConfirmed },
     broadcast: { title: 'Broadcast', icon: 'megaphone', render: renderBroadcast },
+    schedule: { title: 'Schedule', icon: 'calendar', render: renderSchedule },
     flow: { title: 'Flow Builder', icon: 'layers', render: renderBuilder },
     catalog: { title: 'Products & Services', icon: 'image', render: () => { catState.category = ''; renderCatalog(); } },
     ai: { title: 'AI Assistant', icon: 'sparkle', render: renderAi },
@@ -1060,7 +1068,7 @@
       // Agents: their own leads only — inbox, leads, bookings. Settings, broadcasts and the team are for owners.
       $('#nav').innerHTML = `
         <div class="nav-label">My work</div>
-        ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}
+        ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('schedule')}
         <div class="nav-label">Me</div>
         <a href="#" id="me-available" title="Tap to switch. Away: you get no new leads (your own leads stay yours)"></a>`;
       $$('#nav a').forEach((a) => a.addEventListener('click', () => $('#shell').classList.remove('nav-open')));
@@ -1085,7 +1093,7 @@
     }
     $('#nav').innerHTML = `
       <div class="nav-label">Workspace</div>
-      ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('broadcast')}
+      ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('broadcast')}${link('schedule')}
       <div class="nav-label">Configure</div>
       ${link('flow')}${link('catalog')}${link('ai')}${link('profile')}${link('settings')}${link('team')}
       ${isAdmin() ? `<div class="nav-label">Admin</div>${link('clients')}` : ''}
@@ -1143,7 +1151,7 @@
     const [, page = 'overview', arg = null] = (location.hash || '#/overview').split('/');
     let p = PAGES[page] ? page : 'overview';
     if (PAGES[p].admin && !isAdmin()) p = 'overview';
-    if (isAgent() && !['overview', 'inbox', 'leads', 'confirmed'].includes(p)) p = 'overview'; // agents: their own leads only
+    if (isAgent() && !['overview', 'inbox', 'leads', 'confirmed', 'schedule'].includes(p)) p = 'overview'; // agents: their own leads only
     const prev = state.route.page;
     state.route = { page: p, arg: arg ? decodeURIComponent(arg) : null };
     $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === p));
@@ -1662,6 +1670,201 @@
     return Object.keys(d).filter((k) => d[k] !== '' && d[k] != null && typeof d[k] !== 'object' && !(l.bookedAt && slotFields.has(k)))
       .sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999)).map((k) => [fieldLabel(k), String(d[k])]);
   };
+  // ============================================================
+  // Schedule: a month calendar of bookings + follow-up reminders, the customers on one side.
+  // Owners see everyone's (or one person's); agents see only their own leads.
+  // ============================================================
+  const schState = { month: null, day: null, person: '', search: '', side: 'all', items: [], leads: [], loading: false };
+  const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const timeLabel = (iso) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const leadNext = (l) => [l.followUpAt, l.bookedAt].filter((x) => x && Date.parse(x) >= Date.now() - 36e5).sort()[0] || null;
+  function renderSchedule() {
+    if (!schState.month) { const n = new Date(); schState.month = new Date(n.getFullYear(), n.getMonth(), 1); schState.day = dayKey(n); }
+    $('#page').innerHTML = `<div class="page-inner">
+      <div class="page-head"><div><h1>Schedule</h1><p>${isAgent() ? 'Your bookings and follow-ups by day. Drag a customer onto a date, or tap “Schedule”, to set a reminder.' : 'Everyone’s bookings and follow-up reminders by day. Drag a customer onto a date to schedule them; the reminder goes to the person who handles them.'}</p></div></div>
+      <div class="sched">
+        <aside class="card sched-side">
+          <div class="sched-side-head">
+            <div class="search">${icon('search', 'sm')}<input class="input" id="sch-search" placeholder="Search customers" value="${esc(schState.search)}" /></div>
+            <div class="filters" id="sch-side-tabs">
+              <button class="filter ${schState.side === 'all' ? 'active' : ''}" data-side="all">All</button>
+              <button class="filter ${schState.side === 'open' ? 'active' : ''}" data-side="open">Not scheduled</button>
+              <button class="filter ${schState.side === 'planned' ? 'active' : ''}" data-side="planned">Scheduled</button></div>
+          </div>
+          <div class="sched-leads" id="sch-leads"><div style="padding:14px;display:grid;gap:10px">${'<div class="skeleton" style="height:44px"></div>'.repeat(6)}</div></div>
+        </aside>
+        <section class="sched-main">
+          <div class="card sched-cal">
+            <div class="sched-bar">
+              <button class="btn sm" id="sch-prev" title="Previous month">‹</button>
+              <h2 id="sch-title"></h2>
+              <button class="btn sm" id="sch-next" title="Next month">›</button>
+              <button class="btn sm" id="sch-today">Today</button>
+              <span class="spacer"></span>
+              ${assignFilterSelect(schState.person, 'sch-person').replace('Everyone’s leads', 'Everyone').replace('Not assigned yet', 'Nobody yet')}
+              <span class="sched-legend"><i class="k-booking"></i>Booking <i class="k-reminder"></i>Follow-up</span>
+            </div>
+            <div class="sched-week">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => `<span>${d}</span>`).join('')}</div>
+            <div class="sched-grid" id="sch-grid"></div>
+          </div>
+          <div class="card sched-day" id="sch-day"></div>
+        </section>
+      </div></div>`;
+    const move = (n) => { schState.month = new Date(schState.month.getFullYear(), schState.month.getMonth() + n, 1); loadSchedule(); };
+    $('#sch-prev').addEventListener('click', () => move(-1));
+    $('#sch-next').addEventListener('click', () => move(1));
+    $('#sch-today').addEventListener('click', () => { const n = new Date(); schState.month = new Date(n.getFullYear(), n.getMonth(), 1); schState.day = dayKey(n); loadSchedule(); });
+    $('#sch-person')?.addEventListener('change', (e) => { schState.person = e.target.value; loadSchedule(); loadScheduleLeads(); });
+    $('#sch-search').addEventListener('input', debounce((e) => { schState.search = e.target.value.trim(); loadScheduleLeads(); }, 250));
+    $$('#sch-side-tabs .filter').forEach((b) => b.addEventListener('click', () => { schState.side = b.dataset.side; $$('#sch-side-tabs .filter').forEach((x) => x.classList.toggle('active', x === b)); drawScheduleLeads(); }));
+    if (!state.team && !isAgent()) loadTeam().then(() => { if (state.route.page === 'schedule') renderSchedule(); });
+    loadSchedule(); loadScheduleLeads();
+  }
+  const refreshSchedule = debounce(() => { if ($('#sch-grid')) { loadSchedule(); loadScheduleLeads(); } }, 800);
+  /** The 6 weeks shown (Monday first). */
+  function scheduleRange() {
+    const first = schState.month; const start = new Date(first); start.setDate(1 - ((first.getDay() + 6) % 7));
+    const end = new Date(start); end.setDate(start.getDate() + 42);
+    return { start, end };
+  }
+  async function loadSchedule() {
+    const { start, end } = scheduleRange();
+    $('#sch-title').textContent = schState.month.toLocaleDateString([], { month: 'long', year: 'numeric' });
+    drawScheduleGrid();
+    try {
+      const p = new URLSearchParams({ from: start.toISOString(), to: end.toISOString() });
+      if (schState.person) p.set('person', schState.person);
+      schState.items = (await api('GET', `/schedule/${state.tenantId}?${p}`)).items;
+    } catch (err) { toast('Could not load the schedule', err.message, { kind: 'error' }); schState.items = []; }
+    drawScheduleGrid(); drawScheduleDay();
+  }
+  function scheduleByDay() {
+    const by = {};
+    for (const it of schState.items) (by[dayKey(new Date(it.at))] ||= []).push(it);
+    return by;
+  }
+  function drawScheduleGrid() {
+    const grid = $('#sch-grid'); if (!grid) return;
+    const { start } = scheduleRange(); const by = scheduleByDay(); const today = dayKey(new Date());
+    const cells = [];
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start); d.setDate(start.getDate() + i);
+      const k = dayKey(d); const list = by[k] || [];
+      const b = list.filter((x) => x.kind === 'booking').length; const r = list.length - b;
+      cells.push(`<button type="button" class="sched-cell ${d.getMonth() !== schState.month.getMonth() ? 'other' : ''} ${k === today ? 'today' : ''} ${k === schState.day ? 'sel' : ''}" data-day="${k}" title="${list.length ? `${list.length} scheduled` : 'Nothing scheduled'}">
+        <span class="sched-num">${d.getDate()}</span>
+        ${list.length ? `<span class="sched-count">${list.length}</span>` : ''}
+        <span class="sched-chips">${list.slice(0, 3).map((x) => `<span class="sched-chip k-${x.kind}">${esc(timeLabel(x.at))} ${esc(displayName(x.lead))}</span>`).join('')}${list.length > 3 ? `<span class="sched-more">+${list.length - 3} more</span>` : ''}</span>
+        ${list.length ? `<span class="sched-dots">${b ? `<i class="k-booking"></i>${b}` : ''}${r ? ` <i class="k-reminder"></i>${r}` : ''}</span>` : ''}
+      </button>`);
+    }
+    grid.innerHTML = cells.join('');
+    $$('.sched-cell', grid).forEach((c) => {
+      c.addEventListener('click', () => { schState.day = c.dataset.day; $$('.sched-cell', grid).forEach((x) => x.classList.toggle('sel', x === c)); drawScheduleDay(); $('#sch-day')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
+      c.addEventListener('dragover', (e) => { e.preventDefault(); c.classList.add('drop'); });
+      c.addEventListener('dragleave', () => c.classList.remove('drop'));
+      c.addEventListener('drop', (e) => {
+        e.preventDefault(); c.classList.remove('drop');
+        const lead = schState.leads.find((l) => l.phone === e.dataTransfer.getData('text/plain'));
+        if (lead) openScheduleForm(lead, { day: c.dataset.day });
+      });
+    });
+  }
+  /** The chosen day, hour by hour: who is booked / to follow up, and who handles them. */
+  function drawScheduleDay() {
+    const el = $('#sch-day'); if (!el || !schState.day) return;
+    const list = scheduleByDay()[schState.day] || [];
+    const [y, m, d] = schState.day.split('-').map(Number); const date = new Date(y, m - 1, d);
+    const hours = {};
+    for (const it of list) (hours[new Date(it.at).getHours()] ||= []).push(it);
+    const hourLabel = (h) => new Date(y, m - 1, d, h).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    el.innerHTML = `<div class="card-head"><span class="section-icon">${icon('calendar')}</span><div><h2>${esc(date.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' }))}</h2>
+        <p>${list.length ? `${list.length} scheduled — ${list.filter((x) => x.kind === 'booking').length} booking(s), ${list.filter((x) => x.kind === 'reminder').length} follow-up(s)` : 'Nothing scheduled. Drag a customer here, or use “Schedule” in the list.'}</p></div></div>
+      ${list.length ? `<div class="sched-hours">${Object.keys(hours).map(Number).sort((a, b) => a - b).map((h) => `<div class="sched-hour"><div class="sched-hour-t">${esc(hourLabel(h))}</div><div class="sched-hour-list">
+        ${hours[h].map((it) => `<div class="sched-item k-${it.kind}">
+          <span class="sched-time">${esc(timeLabel(it.at))}</span>
+          <div class="person">${avatar(it.lead.name, it.lead.phone)}<div><strong>${esc(displayName(it.lead))}</strong><small>${esc(fmtPhone(it.lead.phone))}</small></div></div>
+          <span class="pill ${it.kind === 'booking' ? 'd-READ' : 'plain'}">${it.kind === 'booking' ? 'Booking' : 'Follow-up'}</span>
+          <span class="sched-note">${esc(it.kind === 'reminder' ? it.note || '' : it.lead.data?.booking_note || leadDetails(it.lead).slice(0, 2).map((x) => x[1]).join(' · '))}</span>
+          ${isAgent() ? '' : `<span class="sched-who" title="Handled by">${icon('user', 'sm')}${esc(memberName(it.lead.assignedTo))}</span>`}
+          <span class="sched-acts"><a class="btn sm" href="#/inbox/${esc(it.lead.phone)}">${icon('chat', 'sm')}Chat</a>
+            ${it.kind === 'reminder' ? `<button class="btn sm" data-edit="${esc(it.lead.phone)}">Change</button><button class="btn sm" data-done="${esc(it.lead.phone)}" title="Done: remove this reminder">${icon('check', 'sm')}Done</button>` : `<button class="btn sm" data-edit="${esc(it.lead.phone)}" title="Add a follow-up reminder">${icon('bell', 'sm')}Remind</button>`}</span>
+        </div>`).join('')}</div></div>`).join('')}</div>` : ''}`;
+    hydrateIcons(el);
+    const leadOf = (p) => list.find((x) => x.lead.phone === p)?.lead;
+    $$('[data-edit]', el).forEach((b) => b.addEventListener('click', () => openScheduleForm(leadOf(b.dataset.edit), { day: schState.day })));
+    $$('[data-done]', el).forEach((b) => b.addEventListener('click', () => clearSchedule(b.dataset.done)));
+  }
+  async function loadScheduleLeads() {
+    try {
+      const p = new URLSearchParams({ limit: '100' });
+      if (schState.search) p.set('search', schState.search);
+      if (schState.person) p.set('assigned', schState.person);
+      schState.leads = (await api('GET', `/leads/${state.tenantId}?${p}`)).data;
+    } catch { schState.leads = []; }
+    drawScheduleLeads();
+  }
+  function drawScheduleLeads() {
+    const el = $('#sch-leads'); if (!el) return;
+    const rows = schState.leads.filter((l) => (schState.side === 'open' ? !leadNext(l) : schState.side === 'planned' ? !!leadNext(l) : true));
+    if (!rows.length) { el.innerHTML = `<div class="empty" style="padding:24px"><p>${schState.search ? 'Nobody matches your search.' : 'No customers here.'}</p></div>`; return; }
+    el.innerHTML = rows.map((l) => { const next = leadNext(l); return `<div class="sched-lead" draggable="true" data-phone="${esc(l.phone)}" title="Drag onto a date to schedule">
+        ${avatar(l.name, l.phone)}<div class="sched-lead-t"><strong>${esc(displayName(l))}</strong>
+        <small>${next ? `${icon(next === l.followUpAt ? 'bell' : 'calendar', 'sm')}${esc(new Date(next).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}` : 'Not scheduled'}${isAgent() ? '' : ` · ${esc(memberName(l.assignedTo))}`}</small></div>
+        <button class="btn sm" data-sch="${esc(l.phone)}">${next === l.followUpAt && next ? 'Change' : 'Schedule'}</button></div>`; }).join('');
+    hydrateIcons(el);
+    $$('.sched-lead', el).forEach((r) => {
+      r.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', r.dataset.phone); e.dataTransfer.effectAllowed = 'move'; r.classList.add('dragging'); });
+      r.addEventListener('dragend', () => r.classList.remove('dragging'));
+      // tap the name: jump the calendar to their next date
+      r.querySelector('.sched-lead-t').addEventListener('click', () => {
+        const l = schState.leads.find((x) => x.phone === r.dataset.phone); const next = l && leadNext(l);
+        if (!next) { openScheduleForm(l); return; }
+        const d = new Date(next); schState.day = dayKey(d);
+        if (d.getMonth() !== schState.month.getMonth() || d.getFullYear() !== schState.month.getFullYear()) { schState.month = new Date(d.getFullYear(), d.getMonth(), 1); loadSchedule(); } else { drawScheduleGrid(); drawScheduleDay(); }
+      });
+    });
+    $$('[data-sch]', el).forEach((b) => b.addEventListener('click', () => openScheduleForm(schState.leads.find((l) => l.phone === b.dataset.sch))));
+  }
+  /** Set / change a follow-up: date, time, what to do, and (owners) who does it. */
+  function openScheduleForm(lead, { day } = {}) {
+    if (!lead) return;
+    const at = lead.followUpAt ? new Date(lead.followUpAt) : null;
+    const dayVal = day || (at ? dayKey(at) : dayKey(new Date(Date.now() + 864e5)));
+    const timeVal = at && (!day || dayKey(at) === day) ? `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '10:00';
+    modal(`<div class="card-head"><span class="section-icon">${icon('bell')}</span><div><h2>Follow up with ${esc(displayName(lead))}</h2><p>${esc(fmtPhone(lead.phone))}${lead.bookedAt ? ` · booked for ${esc(bookedLabel(lead))}` : ''}</p></div></div>
+      <form class="card-body" id="sch-form" style="display:grid;gap:12px">
+        <div class="row wrap" style="gap:10px"><label class="field" style="margin:0;flex:1"><span>Date</span><input class="input" type="date" name="day" value="${dayVal}" required /></label>
+          <label class="field" style="margin:0;flex:1"><span>Time</span><input class="input" type="time" name="time" value="${timeVal}" required /></label></div>
+        <label class="field" style="margin:0"><span>What to do</span><input class="input" name="note" maxlength="300" placeholder="e.g. Call about the price, send the brochure" value="${esc(lead.followUpNote || '')}" /></label>
+        ${!isAgent() && state.team ? `<label class="field" style="margin:0"><span>Who follows up (gets the reminder)</span>${assignSelect(lead, 'sch-who').replace('class="lang-pick"', 'class="input"')}</label>` : ''}
+        <p class="muted" style="margin:0;font-size:13px">At that time the reminder appears on ${isAgent() ? 'your' : 'their'} dashboard${state.push?.on ? ' and phone' : ''} (owners see every reminder).</p>
+      </form>
+      <div class="modal-foot">${lead.followUpAt ? '<button class="btn" id="sch-clear">Remove reminder</button>' : ''}<span class="spacer"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="sch-save">${icon('check')}Save</button></div>`, {
+      onMount: (el, close) => {
+        el.querySelector('#sch-save').addEventListener('click', async () => {
+          const f = el.querySelector('#sch-form');
+          if (!f.reportValidity()) return;
+          const when = new Date(`${f.day.value}T${f.time.value}`);
+          const body = { at: when.toISOString(), note: f.note.value };
+          const who = el.querySelector('#sch-who'); if (who) body.memberId = who.value || null;
+          try {
+            await api('PUT', `/schedule/${state.tenantId}/${lead.phone}`, body);
+            close(); toast('Scheduled', `${displayName(lead)} · ${when.toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}`);
+            schState.day = dayKey(when);
+            if (when.getMonth() !== schState.month?.getMonth() || when.getFullYear() !== schState.month?.getFullYear()) schState.month = new Date(when.getFullYear(), when.getMonth(), 1);
+            if (who) loadTeam();
+            if ($('#sch-grid')) { loadSchedule(); loadScheduleLeads(); }
+          } catch (err) { toast('Could not schedule', err.message, { kind: 'error' }); }
+        });
+        el.querySelector('#sch-clear')?.addEventListener('click', async () => { close(); await clearSchedule(lead.phone); });
+      },
+    });
+  }
+  async function clearSchedule(phone) {
+    try { await api('DELETE', `/schedule/${state.tenantId}/${phone}`); toast('Reminder removed'); if ($('#sch-grid')) { loadSchedule(); loadScheduleLeads(); } } catch (err) { toast('Could not remove it', err.message, { kind: 'error' }); }
+  }
+
   function renderConfirmed() {
     $('#page').innerHTML = `<div class="page-inner">
       <div class="page-head"><div><h1>Confirmed</h1><p>Customers who completed your flow — bookings, appointments and orders — with everything they told the bot.</p></div><span class="spacer"></span>

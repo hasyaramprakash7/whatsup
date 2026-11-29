@@ -12,6 +12,7 @@ import { validateFlow, validateProfile, validateAi, flowFields } from './lib/flo
 import { translateFlow, translateCatalogs, isLang, LANGS } from './lib/lang.js';
 import { LANGUAGES } from './lib/i18n/languages.js';
 import { assignSettings, validateAssign, setAssignee, shareUnassigned, shareEverywhere, releaseMember, workload, canSee, onlyFor } from './lib/assign.js';
+import { scheduleBetween, setFollowUp, dueReminders, validAt } from './lib/schedule.js';
 import { recordEvent, findProblems, runMonitor, dailySummary } from './lib/monitor.js';
 import { forgetCustomer, applyRetention } from './lib/privacy.js';
 import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth, setAvailable,
@@ -980,6 +981,46 @@ const mineOnly = async (c, next) => {
   return lead && canSee(c.get('auth'), lead) ? next() : fail(c, 404, 'Chat not found');
 };
 
+// ---------------- schedule: bookings + follow-up reminders on a calendar ----------------
+/** ?from&to (ISO, at most ~6 weeks); owners may add ?person=<member id>|none. Agents always get only their own leads. */
+app.get('/api/schedule/:tid', tenantAccess(), async (c) => {
+  const q = c.req.query();
+  if (!validAt(q.from) || !validAt(q.to)) return fail(c, 400, 'Send ?from= and ?to= as dates.');
+  if (Date.parse(q.to) - Date.parse(q.from) > 45 * 864e5 || Date.parse(q.to) <= Date.parse(q.from)) return fail(c, 400, 'Ask for at most 45 days.');
+  const only = onlyFor(c.get('auth'));
+  const items = await scheduleBetween(c.env, c.req.param('tid'), new Date(q.from).toISOString(), new Date(q.to).toISOString(), { only, person: only ? '' : String(q.person || '') });
+  return c.json({ success: true, items });
+});
+/** Sets a reminder { at, note, memberId? } (owners may also give the lead to someone). Agents: their own leads only. */
+app.put('/api/schedule/:tid/:phone', tenantAccess(), phoneOk, mineOnly, async (c) => {
+  const { tid, phone } = c.req.param();
+  const b = await c.req.json().catch(() => ({}));
+  if (!validAt(b.at)) return fail(c, 400, 'Pick a date and time.');
+  let lead = await getLead(c.env, tid, phone);
+  if (!lead) return fail(c, 404, 'Customer not found');
+  if (b.memberId !== undefined && !onlyFor(c.get('auth')) && (b.memberId || null) !== (lead.assignedTo || null)) {
+    if (b.memberId) { const m = await getMember(c.env, b.memberId); if (!m || m.tenant_id !== tid || m.revoked_at) return fail(c, 400, 'Pick someone from your team.'); }
+    await setAssignee(c.env, tid, phone, b.memberId || null);
+  }
+  lead = await setFollowUp(c.env, tid, phone, new Date(b.at).toISOString(), b.note);
+  await publish(c.env, tid, 'lead:update', { lead });
+  return c.json({ success: true, lead });
+});
+app.delete('/api/schedule/:tid/:phone', tenantAccess(), phoneOk, mineOnly, async (c) => {
+  const { tid, phone } = c.req.param();
+  const lead = await setFollowUp(c.env, tid, phone, null);
+  if (!lead) return fail(c, 404, 'Customer not found');
+  await publish(c.env, tid, 'lead:update', { lead });
+  return c.json({ success: true, lead });
+});
+/** Cron: reminders that are due go to the dashboard (and phone) of the person who has the lead; owners get all. */
+async function remindersTick(env) {
+  for (const lead of await dueReminders(env)) {
+    await publish(env, lead.tenantId, 'alert', { kind: 'reminder', phone: lead.phone, name: lead.name || '', details: lead.followUpNote || 'Follow up now', assignedTo: lead.assignedTo || null, at: lead.followUpAt });
+  }
+}
+
+
 app.get('/api/chats/:tid', tenantAccess(), async (c) => {
   const q = c.req.query();
   const res = await listChats(c.env, c.req.param('tid'), { limit: Math.min(Math.max(parseInt(q.limit, 10) || 30, 1), 100), search: (q.search || '').trim(), unread: q.unread === 'true', before: q.before || null, only: onlyFor(c.get('auth')), assigned: assignedFilter(q.assigned) });
@@ -1193,5 +1234,6 @@ export default {
     translateCatalogs(env).catch((err) => console.error('[Translate] failed:', err.message)),
     // Customers who wrote and still have nobody: given to someone (every lead always has one person).
     shareEverywhere(env).catch((err) => console.error('[Assign] failed:', err.message)),
+    remindersTick(env).catch((err) => console.error('[Schedule] reminders failed:', err.message)),
   ])),
 };

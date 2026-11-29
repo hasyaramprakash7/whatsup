@@ -195,5 +195,6 @@ export function agentMayDo(method, path) {
   if (method === 'GET') return !/^\/api\/(team|campaigns|monitor)(\/|$)/.test(path) && !/^\/api\/tenants\/[^/]+\/(meta-status|templates)/.test(path);
   return /^\/api\/chats\/[^/]+\/[^/]+\/(messages|read)$/.test(path)
     || (method === 'PATCH' && /^\/api\/chats\/[^/]+\/[^/]+$/.test(path))
+    || /^\/api\/schedule\/[^/]+\/\d+$/.test(path) // reminders on their own leads (checked in the route)
     || /^\/api\/(ws-ticket|push)\//.test(path) || /^\/api\/me(\/|$)/.test(path);
 }
