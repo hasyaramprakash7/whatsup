@@ -177,3 +177,13 @@ test('schedule: bookings + reminders by date; an agent sees only theirs; a due r
   assert.deepEqual(due.map((l) => [l.phone, l.followUpNote, l.assignedTo]), [['911', 'Call about price', 'ravi']]);
   assert.equal((await dueReminders(env, new Date('2026-12-03T09:15:00.000Z'))).length, 0, 'only once');
 });
+
+test('manager: runs the work (broadcasts, CSV, giving leads out, schedule, flow) but not the people, keys or account', async () => {
+  const { managerMayDo } = await import('../src/lib/team.js');
+  for (const [m, p] of [['POST', '/api/campaigns/t1'], ['POST', '/api/leads/t1/assign'], ['POST', '/api/leads/t1/share-out'], ['PUT', '/api/schedule/t1/911'],
+    ['PATCH', '/api/tenants/t1'], ['PUT', '/api/tenants/t1/assignment'], ['POST', '/api/catalog/t1'], ['PATCH', '/api/team/t1/ravi'], ['GET', '/api/team/t1']]) assert.equal(managerMayDo(m, p), true, `${m} ${p}`);
+  for (const [m, p] of [['POST', '/api/team/t1'], ['DELETE', '/api/team/t1/ravi'], ['POST', '/api/tenants/t1/rotate-key'], ['POST', '/api/tenants/t1/shared-key/off'],
+    ['POST', '/api/tenants/t1/meta-setup'], ['DELETE', '/api/chats/t1/911']]) assert.equal(managerMayDo(m, p), false, `${m} ${p}`);
+  const manager = { role: 'tenant', tenantId: 't1', memberId: 'm1', memberRole: 'manager' };
+  assert.equal(onlyFor(manager), null, 'a manager sees every lead');
+});

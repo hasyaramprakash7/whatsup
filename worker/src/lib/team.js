@@ -5,7 +5,9 @@ import { sha256Hex, encryptToken, decryptToken } from './crypto.js';
 const enc = new TextEncoder(); const dec = new TextDecoder();
 export const MEMBER_KEY_PREFIX = 'bxm_';
 export const SESSION_PREFIX = 'bxs_';
-export const ROLES = ['owner', 'agent']; // owner: everything for the business; agent: inbox, leads, bookings only
+// owner: everything; manager: runs the work (all leads, giving leads out, CSV import, broadcasts, schedule, flow,
+// products, AI) but not the people, keys or WhatsApp account; agent: their own leads (chat, follow-ups) only.
+export const ROLES = ['owner', 'manager', 'agent'];
 
 const b64u = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const fromB64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
@@ -191,6 +193,14 @@ export function describeAction(method, path) {
  * "available / away"; broadcasts, the team page, settings and assigning leads are for owners.
  * (Which leads an agent sees is checked by every lead route: assign.canSee / onlyFor.)
  */
+/** What a manager may not do: add / remove people, keys, the WhatsApp account, deleting a customer's data. */
+export function managerMayDo(method, path) {
+  if (method === 'GET') return true;
+  if (/^\/api\/team\/[^/]+(\/[^/]+)?$/.test(path)) return method === 'PATCH'; // away / back only
+  if (/^\/api\/tenants\/[^/]+\/(rotate-key|shared-key\/off|meta-setup|meta-profile-photo)$/.test(path)) return false;
+  if (method === 'DELETE' && /^\/api\/chats\/[^/]+\/\d+$/.test(path)) return false;
+  return true;
+}
 export function agentMayDo(method, path) {
   if (method === 'GET') return !/^\/api\/(team|campaigns|monitor)(\/|$)/.test(path) && !/^\/api\/tenants\/[^/]+\/(meta-status|templates)/.test(path);
   return /^\/api\/chats\/[^/]+\/[^/]+\/(messages|read)$/.test(path)

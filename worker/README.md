@@ -23,6 +23,8 @@ Industry templates (real estate, clinic, salon, restaurant, coaching, shop, gene
 
 ## Sharing leads with the team
 
+**Roles:** *Owner* — everything, including people, keys and the WhatsApp account. *Manager* — runs the work: every lead, giving leads out, CSV import and broadcasts, schedule, flow, products, AI and templates (not people, keys, the business name / alert number, or deleting a customer's data). *Agent* — only their own leads: chats, calls, follow-ups. Checked on the server (`agentMayDo` / `managerMayDo` in `src/lib/team.js`).
+
 Team & security → *How new leads are shared*: by hand, in turn, least busy first, or by rules (language, or an answer such as area → agent). An **agent sees only their own leads** — inbox, leads, bookings, live updates and phone notifications — enforced by the server (`src/lib/assign.js`). Agents can mark themselves *Away*; a removed agent's leads go back and are shared out again.
 
 ## Run locally

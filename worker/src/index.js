@@ -16,7 +16,7 @@ import { scheduleBetween, setFollowUp, dueReminders, validAt } from './lib/sched
 import { recordEvent, findProblems, runMonitor, dailySummary } from './lib/monitor.js';
 import { forgetCustomer, applyRetention } from './lib/privacy.js';
 import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth, setAvailable,
-  startTwoStep, confirmTwoStep, checkTwoStep, disableTwoStep, signSession, verifySession, audit, recentActivity, describeAction, agentMayDo } from './lib/team.js';
+  startTwoStep, confirmTwoStep, checkTwoStep, disableTwoStep, signSession, verifySession, audit, recentActivity, describeAction, agentMayDo, managerMayDo } from './lib/team.js';
 import { TEMPLATES, flowFromTemplate, getTemplate, personalizeFlow } from './lib/templates.js';
 import { WhatsAppClient } from './lib/whatsapp.js';
 import { sendingSettings, dailyLimit, usage, sendingWindow, daysNeeded, costEach, cleanSending, templateShape, cleanParams, createCampaign, getCampaign, listCampaigns, listRecipients,
@@ -99,7 +99,8 @@ app.use('/api/*', async (c, next) => {
   }
   if (auth.needsTwoStep) return fail(c, 401, 'This key uses 2-step sign-in. Sign in on the dashboard with your code.');
   // Agents: inbox, leads and bookings; everything else (settings, flow, products, broadcasts, team) is for owners.
-  if (auth.memberRole === 'agent' && !agentMayDo(c.req.method, c.req.path)) return fail(c, 403, 'Your role (agent) can use the Inbox, Leads and Confirmed pages. Ask the business owner for this.');
+  if (auth.memberRole === 'agent' && !agentMayDo(c.req.method, c.req.path)) return fail(c, 403, 'Your role (agent) can use the Inbox, Leads, Confirmed and Schedule pages. Ask the business owner for this.');
+  if (auth.memberRole === 'manager' && auth.role === 'tenant' && !managerMayDo(c.req.method, c.req.path)) return fail(c, 403, 'Only the business owner can add or remove people, change keys or the WhatsApp account, or delete a customer\'s data.');
   c.set('auth', auth);
   await next();
   // Activity log: every change, with who made it.
@@ -412,6 +413,7 @@ app.patch('/api/tenants/:tid', tenantAccess(), async (c) => {
   const b = await c.req.json().catch(() => ({}));
   const isAdmin = c.get('auth').role === 'admin';
   const patch = {}; const errors = [];
+  if (c.get('auth').memberRole === 'manager' && (b.businessName !== undefined || b.adminNotificationPhone !== undefined)) return fail(c, 403, 'Only the business owner can change the business name or the team alert number.');
 
   if (b.businessName !== undefined) { const v = String(b.businessName).trim(); if (!v || v.length > 120) errors.push('Business name: 1–120 characters.'); patch.businessName = v; }
   if (b.adminNotificationPhone !== undefined) { const p = normalizePhone(b.adminNotificationPhone); if (!isValidPhone(p)) errors.push('Team alert number must include the country code.'); patch.adminNotificationPhone = p; }

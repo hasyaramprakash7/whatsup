@@ -191,6 +191,9 @@
 
   // ---------- the team: who can be given leads (owners load it; agents only ever see their own leads) ----------
   const isAgent = () => state.auth?.memberRole === 'agent' && !isAdmin();
+  /** Manager: runs the work (all leads, broadcasts, CSV, schedule, flow) but not the people, keys or account. */
+  const isManager = () => state.auth?.memberRole === 'manager' && !isAdmin();
+  const ROLE_LABEL = { owner: 'Owner', manager: 'Manager', agent: 'Agent' };
   async function loadTeam() {
     if (isAgent() || !state.tenantId) { state.team = null; return; }
     try {
@@ -202,7 +205,7 @@
   /** "Assigned to" picker for one lead (owners). */
   const assignSelect = (lead, id = 'assign-pick') => (!state.team || isAgent() ? '' : `<select id="${id}" class="lang-pick" title="Who handles this customer (they see only their own leads)">
       <option value="" ${!lead.assignedTo ? 'selected' : ''}>👤 Nobody yet</option>
-      ${state.team.members.map((m) => `<option value="${esc(m.id)}" ${lead.assignedTo === m.id ? 'selected' : ''}>${esc(m.name)}${m.role === 'owner' ? ' (owner)' : ''}${m.available === false ? ' · away' : ''}</option>`).join('')}</select>`);
+      ${state.team.members.map((m) => `<option value="${esc(m.id)}" ${lead.assignedTo === m.id ? 'selected' : ''}>${esc(m.name)}${m.role !== 'agent' ? ` (${(ROLE_LABEL[m.role] || m.role).toLowerCase()})` : ''}${m.available === false ? ' · away' : ''}</option>`).join('')}</select>`);
   async function assignLeads(phones, memberId) {
     const r = await api('POST', `/leads/${state.tenantId}/assign`, { phones, memberId: memberId || null });
     toast(memberId ? `Given to ${memberName(memberId)}` : 'Not assigned any more', `${r.assigned} lead${r.assigned === 1 ? '' : 's'}${memberId ? ' — only they (and owners) see these now.' : ' — owners see them; share them out from Team & security.'}`);
@@ -766,7 +769,7 @@
     $('#login').hidden = true; $('#shell').hidden = false;
     const who = state.auth.memberName || (isAdmin() ? 'Administrator' : state.auth.businessName);
     $('#me-name').textContent = who;
-    $('#me-role').textContent = state.auth.memberName ? `${state.auth.memberRole === 'agent' ? 'Agent' : 'Owner'} · ${isAdmin() ? 'all businesses' : state.auth.businessName}` : (isAdmin() ? 'All businesses' : 'Business account');
+    $('#me-role').textContent = state.auth.memberName ? `${ROLE_LABEL[state.auth.memberRole] || 'Owner'} · ${isAdmin() ? 'all businesses' : state.auth.businessName}` : (isAdmin() ? 'All businesses' : 'Business account');
     $('#me-avatar').outerHTML = avatar(who, 'me').replace('class="avatar ', 'id="me-avatar" class="avatar ');
     log(`Signed in as ${isAdmin() ? 'admin' : state.auth.businessName}.`, 'success');
     await loadTenants();
@@ -1559,8 +1562,8 @@
         <dt>Alert</dt><dd>${l.adminAlertStatus ? `<span class="pill ${l.adminAlertStatus === 'FAILED' ? 'd-FAILED' : 'd-READ'}">${esc(l.adminAlertStatus.toLowerCase())}</span>` : '<span class="muted">None yet</span>'}</dd>
         ${l.adminAlertError ? `<dt>Why</dt><dd style="color:var(--danger)">${esc(l.adminAlertError)}</dd>` : ''}</dl></div>
       <div class="details-section"><h4>Timeline</h4><dl class="kv"><dt>First seen</dt><dd>${esc(new Date(l.createdAt).toLocaleString())}</dd><dt>Last message</dt><dd>${relTime(l.lastMessageAt)}</dd></dl></div>
-      <div class="details-section"><h4>Privacy</h4><p class="muted small" style="margin:0 0 8px">Chats and customer files are kept for 1 year. If this customer asks to be forgotten:</p>
-        <button type="button" class="btn sm danger" id="forget-customer">${icon('trash', 'sm')}Delete this customer's data</button></div>`;
+      ${isAgent() || isManager() ? '' : `<div class="details-section"><h4>Privacy</h4><p class="muted small" style="margin:0 0 8px">Chats and customer files are kept for 1 year. If this customer asks to be forgotten:</p>
+        <button type="button" class="btn sm danger" id="forget-customer">${icon('trash', 'sm')}Delete this customer's data</button></div>`}`;
     hydrateIcons(el);
     $('#forget-customer')?.addEventListener('click', async (e) => {
       if (!confirm(`Delete everything about ${displayName(l)} (+${l.phone})?\n\nThis removes their messages, photos, voice notes, answers and booking. It cannot be undone.`)) return;
@@ -3275,10 +3278,11 @@
         <div class="stack">
           <form class="card" id="biz-form"><div class="card-head"><span class="section-icon">${icon('building')}</span><div><h2>Account</h2><p>Your business account on Agent Desk</p></div></div>
             <div class="card-body stack">
+              ${isManager() ? `<div class="banner blue">${icon('info')}<div>Only the business owner can change the name and the alert number.</div></div>` : ''}<fieldset ${isManager() ? 'disabled' : ''} style="border:0;padding:0;margin:0;display:grid;gap:12px">
               <label class="field"><span>Business name</span><input class="input" name="businessName" required maxlength="120" value="${esc(t.businessName)}" /></label>
               <label class="field"><span>Team alert number</span><input class="input" name="adminNotificationPhone" required value="${esc(t.adminNotificationPhone)}" inputmode="tel" />
                 <span class="hint">Gets a WhatsApp alert when a flow finishes and when a customer needs a person. Include the country code.</span></label>
-              <div class="row"><span class="spacer"></span><button class="btn primary" type="submit">${icon('check')}Save</button></div></div></form>
+              <div class="row"><span class="spacer"></span><button class="btn primary" type="submit">${icon('check')}Save</button></div></fieldset></div></form>
           <form class="card" id="tpl-form"><div class="card-head"><span class="section-icon indigo">${icon('template')}</span><div><h2>WhatsApp templates</h2><p>Names approved in your Meta Business account</p></div></div>
             <div class="card-body stack">
               <div class="grid-2"><label class="field"><span>Broadcast template</span><input class="input" name="broadcastName" placeholder="my_offer_v1" value="${esc(tp.broadcastName || '')}" /></label>
@@ -3485,20 +3489,20 @@
         <div class="card"><div class="card-head"><span class="section-icon">${icon('users')}</span><div><h2>People</h2><p>Each person signs in with their own key. Removing someone signs them out everywhere at once.</p></div></div>
           <div class="card-body stack">
             ${people.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Role</th>${scope !== 'admin' ? '<th>Leads</th><th>New leads</th>' : ''}<th>2-step</th><th>Last active</th><th></th></tr></thead><tbody>
-              ${people.map((m) => `<tr><td data-label="Name"><strong>${esc(m.name)}</strong>${m.id === me.memberId ? ' <span class="pill plain">You</span>' : ''}</td><td data-label="Role">${m.role === 'agent' ? 'Agent' : 'Owner'}</td>
+              ${people.map((m) => `<tr><td data-label="Name"><strong>${esc(m.name)}</strong>${m.id === me.memberId ? ' <span class="pill plain">You</span>' : ''}</td><td data-label="Role">${ROLE_LABEL[m.role] || m.role}</td>
                 ${scope !== 'admin' ? `<td data-label="Leads">${((w) => `<a href="#/leads" data-see="${esc(m.id)}">${w.open} open</a>${w.waiting ? ` · <span class="pill d-FAILED">${w.waiting} waiting</span>` : ''}<br><span class="muted small">${w.won} won of ${w.total}</span>`)(d.workload?.[m.id] || { open: 0, waiting: 0, won: 0, total: 0 })}</td>
                 <td data-label="New leads">${m.role === 'agent' ? `<label class="switch" title="Away: gets no new leads (their own leads stay theirs)"><input type="checkbox" data-available="${esc(m.id)}" ${m.available !== false ? 'checked' : ''} /><span class="track"></span>${m.available !== false ? 'Available' : 'Away'}</label>` : '<span class="muted small">Sees all</span>'}</td>` : ''}
                 <td data-label="2-step">${m.twoStep ? '<span class="pill d-READ">On</span>' : '<span class="pill plain">Off</span>'}</td><td data-label="Last active">${esc(when(m.lastUsedAt))}</td>
-                <td>${m.id === me.memberId ? '' : `<button class="btn sm ghost danger" data-revoke="${esc(m.id)}">${icon('trash', 'sm')}Remove</button>`}</td></tr>`).join('')}
+                <td>${m.id === me.memberId || isManager() ? '' : `<button class="btn sm ghost danger" data-revoke="${esc(m.id)}">${icon('trash', 'sm')}Remove</button>`}</td></tr>`).join('')}
             </tbody></table></div>` : '<p class="muted">No personal keys yet — everyone uses the shared key. Add each person below.</p>'}
-            <form id="team-add" class="row wrap" style="gap:8px;align-items:flex-end">
+            ${isManager() ? `<p class="muted small">Only the business owner can add or remove people.</p>` : `<form id="team-add" class="row wrap" style="gap:8px;align-items:flex-end">
               <label class="field" style="flex:1;min-width:160px"><span>Name</span><input class="input" name="name" maxlength="60" required placeholder="e.g. Ravi (sales)" /></label>
-              <label class="field" style="width:auto"><span>Role</span><select name="role" style="width:auto"><option value="agent">Agent — inbox, leads, bookings</option><option value="owner">Owner — everything</option></select></label>
-              <button class="btn primary">${icon('plus', 'sm')}Add person</button></form>
+              <label class="field" style="width:auto"><span>Role</span><select name="role" style="width:auto"><option value="agent">Agent — own leads: chats, calls, follow-ups</option><option value="manager">Manager — all leads, broadcasts, CSV, schedule, flow</option><option value="owner">Owner — everything, incl. people and keys</option></select></label>
+              <button class="btn primary">${icon('plus', 'sm')}Add person</button></form>`}
             <div id="team-new-key"></div>
           </div></div>
         ${scope !== 'admin' ? sharingCard(d, people) : ''}
-        ${scope !== 'admin' ? `<div class="card"><div class="card-head"><span class="section-icon amber">${icon('key')}</span><div><h2>Shared business key</h2><p>${d.sharedKeyOn ? 'On — anyone with it can sign in. Turn it off once everyone has a personal key.' : 'Off — only personal keys work.'}</p></div></div>
+        ${scope !== 'admin' && !isManager() ? `<div class="card"><div class="card-head"><span class="section-icon amber">${icon('key')}</span><div><h2>Shared business key</h2><p>${d.sharedKeyOn ? 'On — anyone with it can sign in. Turn it off once everyone has a personal key.' : 'Off — only personal keys work.'}</p></div></div>
           ${d.sharedKeyOn ? `<div class="card-body"><button class="btn danger" id="shared-off">${icon('key', 'sm')}Turn off the shared key</button><p class="hint">Needs at least one owner with a personal key. You can create a new shared key later in Settings.</p></div>` : ''}</div>` : ''}
       </div><div class="stack">
         <div class="card"><div class="card-head"><span class="section-icon green">${icon('shield')}</span><div><h2>Your 2-step sign-in</h2><p>A 6-digit code from an authenticator app (Google or Microsoft Authenticator) is needed to sign in, so a stolen key alone is useless.</p></div></div>
@@ -3510,7 +3514,7 @@
       </div></div>`;
     hydrateIcons($('#team-body'));
     $('#team-scope')?.addEventListener('change', (e) => { teamState.scope = e.target.value; renderTeam(); });
-    $('#team-add').addEventListener('submit', async (e) => {
+    $('#team-add')?.addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.currentTarget;
       try {
         const { key, member } = await api('POST', `/team/${scope}`, { name: f.name.value.trim(), role: f.role.value });
