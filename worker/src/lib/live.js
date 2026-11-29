@@ -10,6 +10,6 @@ export function agentFrame(event, data, member) {
     return lead?.phone ? JSON.stringify({ event: 'lead:removed', data: { phone: lead.phone } }) : null;
   }
   if (event === 'alert') return data?.assignedTo === member ? JSON.stringify({ event, data }) : null;
-  if (event === 'lead:removed') return JSON.stringify({ event, data });
+  if (event === 'lead:removed' || event === 'leads:assigned') return JSON.stringify({ event, data }); // reload: their list may have changed
   return null; // broadcasts, campaigns, settings: owners only
 }

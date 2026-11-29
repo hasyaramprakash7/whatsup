@@ -146,7 +146,7 @@ export async function leadStats(env, tenantId, { only = null } = {}) {
         SUM(CASE WHEN unread_count > 0 THEN 1 ELSE 0 END) AS unreadChats,
         SUM(CASE WHEN bot_paused = 1 AND last_message_direction = 'in' THEN 1 ELSE 0 END) AS needsReply
       FROM leads WHERE tenant_id = ?${mine}`).bind(dayAgo, tenantId, ...m),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND status NOT IN ('CONVERTED', 'COLD') AND last_message_at IS NOT NULL").bind(tenantId),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND status != 'COLD' AND last_inbound_at IS NOT NULL").bind(tenantId),
   ]);
   const status = Object.fromEntries(LEAD_STATUSES.map((s) => [s, 0]));
   for (const r of byStatus.results) status[r.status] = r.n;

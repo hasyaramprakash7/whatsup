@@ -17,7 +17,8 @@ const now = () => new Date().toISOString();
 export function assignSettings(tenant) {
   const t = tenant?.team || {};
   return {
-    mode: ASSIGN_MODES.includes(t.mode) ? t.mode : 'off',
+    // Never chosen: every new lead is given to someone, in turn. "By hand only" is 'off', chosen on purpose.
+    mode: ASSIGN_MODES.includes(t.mode) ? t.mode : 'turn',
     fallback: FALLBACKS.includes(t.fallback) ? t.fallback : 'turn',
     rules: Array.isArray(t.rules) ? t.rules : [],
   };
@@ -48,13 +49,19 @@ export function ruleMatches(rule, lead) {
   return !!answer && answer.includes(norm(rule.value));
 }
 
-/** Agents who can get new leads now: not removed, available. */
+/**
+ * Who can get new leads now: the available agents (not removed, not away). A business without agents shares its
+ * leads between its owners instead, so every lead always has one person.
+ */
 async function availableAgents(env, tenantId) {
-  const { results } = await env.DB.prepare(`SELECT m.id, m.name, m.last_assigned_at,
+  const { results } = await env.DB.prepare(`SELECT m.id, m.name, m.role, m.last_assigned_at,
       (SELECT COUNT(*) FROM leads l WHERE l.tenant_id = m.tenant_id AND l.assigned_to = m.id AND l.${OPEN}) AS open
-    FROM team_members m WHERE m.tenant_id = ? AND m.role = 'agent' AND m.revoked_at IS NULL AND m.available = 1 ORDER BY m.created_at`).bind(tenantId).all();
-  return results;
+    FROM team_members m WHERE m.tenant_id = ? AND m.revoked_at IS NULL AND m.available = 1 ORDER BY m.created_at`).bind(tenantId).all();
+  const agents = results.filter((m) => m.role === 'agent');
+  return agents.length ? agents : results.filter((m) => m.role === 'owner');
 }
+/** Customers who wrote to the business (imported contacts who never replied are not "leads coming in"). */
+const WROTE = "last_inbound_at IS NOT NULL AND status != 'COLD'";
 
 /** The next agent by "turn" (longest since their last lead) or "least" (fewest open leads). */
 export function pickAgent(agents, how) {
@@ -102,12 +109,13 @@ export async function autoAssign(env, tenant, lead, stage = 'new') {
  * Shares out leads nobody has (the "Share out now" button, or the leads of someone who was removed).
  * how: 'turn' | 'least'. Returns how many were given out.
  */
-export async function shareUnassigned(env, tenant, how = 'turn', { limit = 500, phones = null } = {}) {
+export async function shareUnassigned(env, tenant, how = 'turn', { limit = 500, phones = null, quietFor = 0 } = {}) {
   const agents = await availableAgents(env, tenant._id);
   if (!agents.length) return 0;
+  const before = new Date(Date.now() - quietFor).toISOString();
   const { results } = phones
     ? await env.DB.prepare(`SELECT phone FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND phone IN (${phones.map(() => '?').join(',')})`).bind(tenant._id, ...phones).all()
-    : await env.DB.prepare(`SELECT phone FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND ${OPEN} AND last_message_at IS NOT NULL ORDER BY last_message_at DESC LIMIT ?`).bind(tenant._id, limit).all();
+    : await env.DB.prepare(`SELECT phone FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND ${WROTE} AND last_inbound_at <= ? ORDER BY last_message_at DESC LIMIT ?`).bind(tenant._id, before, limit).all();
   let n = 0;
   for (const { phone } of results) {
     const who = pickAgent(agents, how);
@@ -115,6 +123,28 @@ export async function shareUnassigned(env, tenant, how = 'turn', { limit = 500, 
     if (!lead) continue;
     n++; who.open++; who.last_assigned_at = lead.assignedAt;
   }
+  return n;
+}
+
+/**
+ * Every 10 minutes (cron): any customer who wrote and still has nobody is given to someone, for every business that
+ * shares leads — older chats from before sharing was on, or messages that came while nobody was available.
+ * With rules, a chat is left 30 minutes for a rule to fit first. Returns how many were given out.
+ */
+export async function shareEverywhere(env, { perBusiness = 200 } = {}) {
+  const { results } = await env.DB.prepare('SELECT id, team FROM tenants WHERE is_active = 1').all();
+  let n = 0;
+  for (const r of results) {
+    let team = {}; try { team = JSON.parse(r.team || '{}') || {}; } catch { /* default */ }
+    const s = assignSettings({ team });
+    const how = s.mode === 'off' ? null : s.mode === 'rules' ? (s.fallback === 'none' ? null : s.fallback) : s.mode;
+    if (!how) continue;
+    const k = await shareUnassigned(env, { _id: r.id }, how, { limit: perBusiness, quietFor: s.mode === 'rules' ? 30 * 60000 : 0 });
+    // Open dashboards (owners' and agents') reload their lists.
+    if (k && env.HUB) await env.HUB.get(env.HUB.idFromName(r.id)).publish('leads:assigned', { count: k }, null).catch(() => {});
+    n += k;
+  }
+  if (n) console.log(`[Assign] ${n} waiting lead(s) given out`);
   return n;
 }
 

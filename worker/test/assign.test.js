@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readdirSync, readFileSync } from 'node:fs';
-import { autoAssign, setAssignee, shareUnassigned, releaseMember, validateAssign, canSee, onlyFor, workload } from '../src/lib/assign.js';
+import { autoAssign, setAssignee, shareUnassigned, shareEverywhere, releaseMember, validateAssign, canSee, onlyFor, workload } from '../src/lib/assign.js';
 import { listLeads, listChats, leadStats, getLead } from '../src/lib/db.js';
 import { agentMayDo } from '../src/lib/team.js';
 import { agentFrame } from '../src/lib/live.js';
@@ -31,8 +31,8 @@ function setup(team = {}) {
       ('boss', 't1', 'Owner', 'owner', 'k3', '2026-01-03'), ('gone', 't1', 'Old', 'agent', 'k4', '2026-01-04');
     UPDATE team_members SET revoked_at = '2026-02-01' WHERE id = 'gone';`);
   const lead = (phone, extra = {}) => {
-    db.prepare(`INSERT INTO leads (id, tenant_id, phone, name, status, data, language, last_message_at) VALUES (?, 't1', ?, ?, ?, ?, ?, ?)`)
-      .run(`id-${phone}`, phone, extra.name || '', extra.status || 'ENGAGED', JSON.stringify(extra.data || {}), extra.language || null, '2026-11-29T10:00:00Z');
+    db.prepare(`INSERT INTO leads (id, tenant_id, phone, name, status, data, language, last_message_at, last_inbound_at) VALUES (?, 't1', ?, ?, ?, ?, ?, ?, ?)`)
+      .run(`id-${phone}`, phone, extra.name || '', extra.status || 'ENGAGED', JSON.stringify(extra.data || {}), extra.language || null, '2026-11-29T10:00:00Z', extra.neverWrote ? null : '2026-11-29T10:00:00Z');
     return { phone, assignedTo: null, data: extra.data || {}, language: extra.language || null };
   };
   return { db, env: { DB }, tenant: { _id: 't1', team }, lead };
@@ -135,4 +135,21 @@ test('rules are checked: an agent that is not in the business, a missing answer'
   assert.match(validateAssign({ mode: 'rules', rules: [{ kind: 'language', value: 'ta', memberId: 'x' }] }, ['ravi']).errors[0], /agents/);
   assert.match(validateAssign({ mode: 'rules', rules: [{ kind: 'field', field: 'area', value: '', memberId: 'ravi' }] }, ['ravi']).errors[0], /answer/);
   assert.deepEqual(validateAssign({ mode: 'least' }, ['ravi']).errors, []);
+});
+
+test('never set up: every new lead is shared in turn; no agents → the owners take turns', async () => {
+  const { db, env, tenant, lead } = setup({});
+  assert.equal((await autoAssign(env, tenant, lead('911'), 'new')).assignedTo, 'ravi');
+  db.exec("UPDATE team_members SET revoked_at = 'x' WHERE role = 'agent'");
+  assert.equal((await autoAssign(env, tenant, lead('912'), 'new')).assignedTo, 'boss', 'only owners left');
+});
+
+test('every 10 minutes: customers who wrote and have nobody are given out; imported contacts and "by hand" businesses are not', async () => {
+  const { db, env, lead } = setup({});
+  lead('911', { status: 'CONVERTED' }); lead('912'); lead('913', { neverWrote: true }); lead('914', { status: 'COLD' });
+  assert.equal(await shareEverywhere(env), 2);
+  assert.equal((await getLead(env, 't1', '913')).assignedTo, null, 'never wrote');
+  assert.equal((await getLead(env, 't1', '914')).assignedTo, null, 'opted out');
+  db.exec(`UPDATE tenants SET team = '{"mode":"off"}'`); lead('915');
+  assert.equal(await shareEverywhere(env), 0, 'by hand only: left for the owner');
 });

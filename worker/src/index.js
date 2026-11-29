@@ -11,7 +11,7 @@ import { normalizePhone, isValidPhone, parseCsv, pickPhone, pickName, nowIso } f
 import { validateFlow, validateProfile, validateAi, flowFields } from './lib/flow.js';
 import { translateFlow, translateCatalogs, isLang, LANGS } from './lib/lang.js';
 import { LANGUAGES } from './lib/i18n/languages.js';
-import { assignSettings, validateAssign, setAssignee, shareUnassigned, releaseMember, workload, canSee, onlyFor } from './lib/assign.js';
+import { assignSettings, validateAssign, setAssignee, shareUnassigned, shareEverywhere, releaseMember, workload, canSee, onlyFor } from './lib/assign.js';
 import { recordEvent, findProblems, runMonitor, dailySummary } from './lib/monitor.js';
 import { forgetCustomer, applyRetention } from './lib/privacy.js';
 import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth, setAvailable,
@@ -399,7 +399,6 @@ app.put('/api/tenants/:tid/assignment', tenantAccess(), async (c) => {
   const agents = (await listMembers(c.env, tid)).filter((m) => !m.revokedAt && m.role === 'agent').map((m) => m.id);
   const { value, errors } = validateAssign(await c.req.json().catch(() => ({})), agents);
   if (errors.length) return fail(c, 400, errors[0], { errors });
-  if (value.mode !== 'off' && !agents.length) return fail(c, 400, 'Add at least one agent on this page first.');
   const t = await updateTenant(c.env, tid, { team: value });
   return c.json({ success: true, data: assignSettings(t) });
 });
@@ -1180,5 +1179,7 @@ export default {
     // Chat messages and customers' files are kept for RETENTION_DAYS (default 365), then deleted.
     applyRetention(env, Number(env.RETENTION_DAYS) || 365).catch((err) => console.error('[Privacy] retention failed:', err.message)),
     translateCatalogs(env).catch((err) => console.error('[Translate] failed:', err.message)),
+    // Customers who wrote and still have nobody: given to someone (every lead always has one person).
+    shareEverywhere(env).catch((err) => console.error('[Assign] failed:', err.message)),
   ])),
 };

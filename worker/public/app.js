@@ -3152,7 +3152,7 @@
   // ---- Sharing the work: how new leads go to the agents ----
   const SHARE_MODES = [
     ['off', 'By hand only', 'New leads wait with the owners; you give each one to someone (Leads page or the chat).'],
-    ['turn', 'In turn', 'Each new lead goes to the next available agent: Ravi, Priya, Ravi, Priya…'],
+    ['turn', 'In turn (default)', 'Each new lead goes to the next available agent: Ravi, Priya, Ravi, Priya…'],
     ['least', 'Least busy first', 'Each new lead goes to the available agent with the fewest open leads.'],
     ['rules', 'By rules', 'By what the customer says: their language, or an answer in your flow (e.g. area “Kokapet” → Ravi).'],
   ];
@@ -3172,8 +3172,8 @@
     return `<div class="card" id="sharing"><div class="card-head"><span class="section-icon green">${icon('users')}</span><div><h2>How new leads are shared</h2>
         <p>Give each agent their own customers. An agent sees only the leads given to them — in the Inbox, Leads, Confirmed and on their phone. Owners see everything.</p></div></div>
       <div class="card-body stack">
-        ${agents.length ? '' : `<div class="banner amber">${icon('info')}<div>Add at least one person with the role <strong>Agent</strong> above first.</div></div>`}
-        <div class="stack" style="gap:6px">${SHARE_MODES.map(([v, t, hint]) => `<label class="row" style="gap:8px;align-items:flex-start"><input type="radio" name="share-mode" value="${v}" ${a.mode === v ? 'checked' : ''} ${!agents.length && v !== 'off' ? 'disabled' : ''} />
+        ${agents.length ? '' : `<div class="banner blue">${icon('info')}<div>No agents yet, so leads are shared between the <strong>owners</strong>. Add people with the role <strong>Agent</strong> above to give leads to them.</div></div>`}
+        <div class="stack" style="gap:6px">${SHARE_MODES.map(([v, t, hint]) => `<label class="row" style="gap:8px;align-items:flex-start"><input type="radio" name="share-mode" value="${v}" ${a.mode === v ? 'checked' : ''}  />
           <span><strong>${t}</strong><br><span class="muted small">${hint}</span></span></label>`).join('')}</div>
         <div id="share-rules" class="stack" style="gap:8px" ${a.mode === 'rules' ? '' : 'hidden'}>
           <div id="rule-list" class="stack" style="gap:6px">${sharingDraft.rules.map(ruleRow).join('') || '<p class="muted small">No rules yet.</p>'}</div>
@@ -3183,8 +3183,8 @@
             <option value="least" ${a.fallback === 'least' ? 'selected' : ''}>Give to the least busy agent once the conversation is done</option>
             <option value="none" ${a.fallback === 'none' ? 'selected' : ''}>Keep with the owners (give it by hand)</option></select></label>
           <p class="hint">Rules are checked top to bottom; the first one that fits wins. An agent who is away is skipped.</p></div>
-        <div class="row wrap" style="gap:8px"><button class="btn primary" id="share-save" ${agents.length ? '' : 'disabled'}>${icon('check', 'sm')}Save</button>
-          <button class="btn" id="share-now" ${agents.length ? '' : 'disabled'} title="Give every open lead that nobody has yet to the available agents">${icon('users', 'sm')}Share out unassigned leads now</button></div>
+        <div class="row wrap" style="gap:8px"><button class="btn primary" id="share-save">${icon('check', 'sm')}Save</button>
+          <button class="btn" id="share-now" title="Give every open lead that nobody has yet to the available agents">${icon('users', 'sm')}Share out unassigned leads now</button></div>
         <p class="hint">Phone notifications for a lead go to its agent (and to owners). Agents can mark themselves <em>Away</em> to stop getting new leads.</p>
       </div></div>`;
   }
