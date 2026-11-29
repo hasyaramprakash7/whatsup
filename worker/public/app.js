@@ -1043,7 +1043,15 @@
     if (state.route.page === 'overview') refreshOverview();
     if (state.route.page === 'leads') refreshLeads();
     if (state.route.page === 'confirmed') refreshConfirmed();
-    if (state.route.page === 'schedule') refreshSchedule();
+    if (state.route.page === 'schedule' && scheduleTouched(lead)) refreshSchedule();
+  }
+  /** Did this lead change anything the Schedule page shows (its dates, name, or who handles it)? */
+  function scheduleTouched(lead) {
+    const known = schState.leads.find((l) => l.phone === lead.phone) || schState.items.find((x) => x.lead.phone === lead.phone)?.lead;
+    if (!known) return !!(lead.followUpAt || lead.bookedAt);
+    const changed = ['followUpAt', 'followUpNote', 'bookedAt', 'assignedTo', 'name'].some((k) => (lead[k] ?? null) !== (known[k] ?? null));
+    if (changed) Object.assign(known, lead);
+    return changed;
   }
 
   // ============================================================
@@ -1683,6 +1691,7 @@
   const leadNext = (l) => [l.followUpAt, l.bookedAt].filter((x) => x && Date.parse(x) >= Date.now() - 36e5).sort()[0] || null;
   function renderSchedule() {
     if (!schState.month) { const n = new Date(); schState.month = new Date(n.getFullYear(), n.getMonth(), 1); schState.day = dayKey(n); }
+    schState.view = null; schState.drawn = null; // a fresh page: draw everything once
     $('#page').innerHTML = `<div class="page-inner">
       <div class="page-head"><div><h1>Schedule</h1><p>${isAgent() ? 'Your bookings and follow-ups by day. Drag a customer onto a date, or tap “Schedule”, to set a reminder.' : 'Everyone’s bookings and follow-up reminders by day. Drag a customer onto a date to schedule them; the reminder goes to the person who handles them.'}</p></div></div>
       <div class="sched">
@@ -1732,13 +1741,21 @@
   }
   async function loadSchedule() {
     const { start, end } = scheduleRange();
-    $('#sch-title').textContent = schState.month.toLocaleDateString([], { month: 'long', year: 'numeric' });
-    drawScheduleGrid();
+    const view = `${start.toISOString()}|${schState.person}`;
+    if ($('#sch-title')) $('#sch-title').textContent = schState.month.toLocaleDateString([], { month: 'long', year: 'numeric' });
+    // Another month or person: start from an empty calendar. The same view (a live refresh): keep what is shown.
+    if (view !== schState.view) { schState.view = view; schState.items = []; schState.drawn = null; drawScheduleGrid(); drawScheduleDay(); }
+    let items;
     try {
       const p = new URLSearchParams({ from: start.toISOString(), to: end.toISOString() });
       if (schState.person) p.set('person', schState.person);
-      schState.items = (await api('GET', `/schedule/${state.tenantId}?${p}`)).items;
-    } catch (err) { toast('Could not load the schedule', err.message, { kind: 'error' }); schState.items = []; }
+      items = (await api('GET', `/schedule/${state.tenantId}?${p}`)).items;
+    } catch (err) { toast('Could not load the schedule', err.message, { kind: 'error' }); return; }
+    if (schState.view !== view) return; // the month changed while loading
+    schState.items = items;
+    const sig = JSON.stringify(items.map((x) => [x.kind, x.at, x.note, x.lead.phone, x.lead.name, x.lead.assignedTo, x.lead.data?.booking_note]));
+    if (sig === schState.drawn) return; // nothing changed: no redraw, nothing moves
+    schState.drawn = sig;
     drawScheduleGrid(); drawScheduleDay();
   }
   function scheduleByDay() {
@@ -1812,6 +1829,11 @@
   function drawScheduleLeads() {
     const el = $('#sch-leads'); if (!el) return;
     const rows = schState.leads.filter((l) => (schState.side === 'open' ? !leadNext(l) : schState.side === 'planned' ? !!leadNext(l) : true));
+    const sig = JSON.stringify([schState.side, schState.search, rows.map((l) => [l.phone, l.name, l.followUpAt, l.bookedAt, l.assignedTo])]);
+    if (sig === el.dataset.sig) return;
+    el.dataset.sig = sig;
+    const keepScroll = el.scrollTop;
+    requestAnimationFrame(() => { el.scrollTop = keepScroll; });
     if (!rows.length) { el.innerHTML = `<div class="empty" style="padding:24px"><p>${schState.search ? 'Nobody matches your search.' : 'No customers here.'}</p></div>`; return; }
     el.innerHTML = rows.map((l) => { const next = leadNext(l); return `<div class="sched-lead" draggable="true" data-phone="${esc(l.phone)}" title="Drag onto a date to schedule">
         ${avatar(l.name, l.phone)}<div class="sched-lead-t"><strong>${esc(displayName(l))}</strong>
