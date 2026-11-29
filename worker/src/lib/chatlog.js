@@ -1,4 +1,5 @@
 // Stores every WhatsApp message (customer, bot, AI, team, broadcast) and pushes it to open dashboards.
+import { markReplied } from './campaigns.js';
 import { insertMessage, upsertLead } from './db.js';
 
 const MEDIA_LABELS = { image: '📷 Photo', video: '🎥 Video', audio: '🎤 Voice message', voice: '🎤 Voice message', document: '📄 Document', sticker: '💟 Sticker', location: '📍 Location', contacts: '👤 Contact', reaction: 'Reaction' };
@@ -6,7 +7,7 @@ const MEDIA_LABELS = { image: '📷 Photo', video: '🎥 Video', audio: '🎤 Vo
 /** Sends a live event to everyone watching this business's dashboard. Never throws. */
 export async function publish(env, tenantId, event, data) {
   try {
-    await env.HUB.get(env.HUB.idFromName(String(tenantId))).publish(event, data);
+    await env.HUB.get(env.HUB.idFromName(String(tenantId))).publish(event, data, String(tenantId));
   } catch (err) {
     console.warn(`[Realtime] publish ${event} failed:`, err.message);
   }
@@ -70,6 +71,7 @@ export function describeInbound(message) {
   if (saved?.tooLarge) meta.tooLarge = true;
   // A voice note's text is its transcript, so the Inbox, the AI and the lead history can read it.
   if (saved?.transcript) return { type: t, text: saved.transcript, meta: { ...meta, transcript: true } };
+  if (saved?.unclear) return { type: t, text: '', meta: { ...meta, note: 'Not clear enough to write down — the customer was asked to type it or send it again.' } };
   return { type: t, text: media.caption || '', meta };
 }
 
@@ -115,5 +117,8 @@ export async function recordMessage(env, { tenantId, phone, direction, sentBy, t
 export const outboundRecorder = (env, tenantId, sentBy) => (payload, response) =>
   recordMessage(env, { tenantId, phone: payload.to, direction: 'out', sentBy, ...describeOutbound(payload), waMessageId: response?.messages?.[0]?.id || null });
 
-export const recordInbound = (env, tenantId, from, message, profileName) =>
-  recordMessage(env, { tenantId, phone: from, direction: 'in', sentBy: 'customer', ...describeInbound(message), waMessageId: message.id || null, profileName });
+export async function recordInbound(env, tenantId, from, message, profileName) {
+  const out = await recordMessage(env, { tenantId, phone: from, direction: 'in', sentBy: 'customer', ...describeInbound(message), waMessageId: message.id || null, profileName });
+  await markReplied(env, tenantId, from).catch(() => {}); // counts as "replied" for the campaign that messaged them
+  return out;
+}

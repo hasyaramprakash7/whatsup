@@ -1,8 +1,9 @@
 // Validation for the Flow Builder, Business Profile and AI settings, plus small flow helpers.
 import { DEFAULT_MESSAGES } from './templates.js';
+import { flowStrings, stringLimit } from './lang.js';
 
 export const STEP_TYPES = ['choice', 'question', 'slots', 'send', 'finish'];
-export const QUESTION_INPUTS = ['text', 'name', 'email', 'phone', 'number', 'date', 'location'];
+export const QUESTION_INPUTS = ['text', 'name', 'email', 'phone', 'number', 'date', 'location', 'file'];
 export const SEND_KINDS = ['text', 'document', 'location', 'catalog'];
 const ITEM_ID_RE = /^[0-9a-f-]{36}$/i;
 const itemId = (v) => (ITEM_ID_RE.test(String(v || '')) ? String(v) : null);
@@ -118,7 +119,22 @@ export function validateFlow(input) {
     if (v.length > 4096) errors.push(`Message "${k}" must be 4096 characters or fewer.`);
     messages[k] = v;
   }
-  return { value: { enabled: input.enabled !== false, template: str(input.template) || null, steps, messages }, errors };
+  // Telugu wording: { te: { "<key>": "<text>" } } with the keys of lang.flowStrings (texts of steps/options that no longer
+  // exist are dropped; a missing one falls back to the English text).
+  const value = { enabled: input.enabled !== false, template: str(input.template) || null, steps, messages };
+  const te = input.i18n?.te && typeof input.i18n.te === 'object' ? input.i18n.te : null;
+  if (te) {
+    const keys = new Set(Object.keys(flowStrings(value)));
+    const clean = {};
+    for (const [k, v] of Object.entries(te)) {
+      const t = str(v);
+      if (!keys.has(k) || !t) continue;
+      if (t.length > stringLimit(k, value)) { errors.push(`Telugu text "${k}" is longer than WhatsApp allows (${stringLimit(k, value)} characters).`); continue; }
+      clean[k] = t;
+    }
+    value.i18n = { te: clean };
+  }
+  return { value, errors };
 }
 
 export function validateProfile(input) {
@@ -149,6 +165,7 @@ export function validateProfile(input) {
   return { value, errors };
 }
 
+export const VOICE_LANGUAGES = ['te', 'ta', 'kn', 'ml', 'mr', 'gu', 'bn', 'pa', 'or', 'ur', 'hi', 'en', 'auto'];
 export function validateAi(input) {
   const errors = [];
   const a = input && typeof input === 'object' ? input : {};
@@ -163,6 +180,8 @@ export function validateAi(input) {
     hoursFrom: str(a.hoursFrom) || '09:00',
     hoursTo: str(a.hoursTo) || '21:00',
     days: Array.isArray(a.days) ? [...new Set(a.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort() : [0, 1, 2, 3, 4, 5, 6],
+    // The local language customers speak in voice notes (besides English and Hindi), so they are written down correctly.
+    voiceLanguage: VOICE_LANGUAGES.includes(a.voiceLanguage) ? a.voiceLanguage : 'te',
   };
   const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
   if (!HHMM.test(value.hoursFrom) || !HHMM.test(value.hoursTo)) errors.push('AI hours: use times like 09:00 and 21:00.');

@@ -11,6 +11,7 @@ const RESPONSE_SCHEMA = {
     reply: { type: 'string' },
     item_ids: { type: 'array', items: { type: 'string' } },
     send_document: { type: 'boolean' },
+    requested_time: { type: ['string', 'null'] },
   },
   required: ['action', 'reply'],
 };
@@ -40,7 +41,7 @@ function businessFacts(tenant) {
   return lines.join('\n');
 }
 
-function systemPrompt(tenant, aiCfg, pending, catalog, customerPlace = null, offset = '+05:30') {
+function systemPrompt(tenant, aiCfg, pending, catalog, customerPlace = null, offset = '+05:30', language = null, booking = null) {
   const name = tenant.profile?.displayName || tenant.businessName;
   const items = catalogFacts(catalog);
   return [
@@ -54,9 +55,16 @@ function systemPrompt(tenant, aiCfg, pending, catalog, customerPlace = null, off
     '',
     'RULES:',
     '- Answer ONLY from the business information above. Never invent prices, availability, offers, addresses or policies.',
+    items ? '- BUDGET: when the customer says their budget (e.g. "20 lakhs", "2 crores", "50 L"), compare it with the prices above: answer with the products that fit or come closest (cheapest first, at most 3; put their ids in "item_ids") and say so in one line. A low budget is never a reason to hand over.' : '',
+    '- Opinions like "is it good?", "is it worth it?": answer only with the facts above (features, location, possession, availability) — never promise returns, appreciation or quality you were not told about.',
     '- If the answer is not in the information, or the customer asks for a person, a call, a complaint or anything sensitive, use action "handoff" and say a team member will contact them.',
-    '- Reply in the same language the customer writes in. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*).',
+    language === 'te'
+      ? '- The customer speaks Telugu: ALWAYS reply in simple, everyday Telugu (Telugu script), even if they write in English letters. Keep project names, prices, numbers and common English words (BHK, site visit, project) as they are. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*). The same rule applies in Telugu: state ONLY facts written in the business information above; if something (schools, hospitals, distances, offers, loans, amenities…) is not written there, do NOT say yes or no — say our team will confirm it (action "handoff" if they insist).'
+      : language === 'en'
+        ? '- Reply in English. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*).'
+        : '- Reply in the same language the customer writes in. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*).',
     '- Never ask for payment details, passwords or ID numbers.',
+    tenant.industry === 'placement' ? '- Recruitment agency: never guarantee a job, selection or a salary, and never ask candidates for any fee or deposit (registration is free). Salary and openings only as written above; otherwise say the recruiter will confirm. If they ask how to send a resume, say they can upload it here as a PDF or Word document.' : '',
     tenant.industry === 'software' ? '- Never write prices, budgets or amounts. If they ask about cost, say every project gets its own quotation and ask for their budget and the options they need; our team will send an exact quotation by email or call.' : '',
     '- Never write a web link unless it appears exactly in the business information above. Never make up links (no example.com or placeholders).',
     '- Do not point to the brochure instead of answering. If the answer is not in the information, use "handoff". If the customer asks for the brochure, set "send_document": true with a short reply.',
@@ -66,13 +74,17 @@ function systemPrompt(tenant, aiCfg, pending, catalog, customerPlace = null, off
       ? `CURRENT STEP: the customer was asked: "${pending.question}"\nThe valid options are:\n${pending.options.map((o) => `- ${o.id}: ${o.title}`).join('\n')}\n`
         + `Today is ${todayLabel(offset)}. `
         + 'If the customer\'s message clearly picks one of these options (in any wording or language), use action "select" with that option_id and a short acknowledgement as reply. '
-        + (pending.slots ? 'These options are appointment times. Only select one if its day AND time match what the customer asked for. If they ask for a day or time that is not in the list (for example "today 10 am" when the options say "Tomorrow, 10 AM"), do NOT select: use action "answer", say that time is not available to book here, and ask them to pick one of the listed times or say our team will call to arrange their preferred time. ' : '')
-        + 'If they ask a question instead, use action "answer" (the original question will be repeated to them after your reply, so do not repeat the options).'
+        + (pending.slots ? 'These options are appointment times. Only select one if its day AND time match what the customer asked for. If they ask for a different day or time (in any language, e.g. Telugu "repu moodu gantalaki" = tomorrow at 3), do NOT select and do NOT refuse: use action "answer", set "requested_time" to that day and time as "YYYY-MM-DD HH:MM" (24-hour, local time; times 1–8 without AM/PM mean PM) and a short reply. If they give a day but no time, ask what time suits them. ' : '')
+        + (pending.slots
+          ? 'If they ask a question instead, use action "answer": answer it, then end with ONE short sentence inviting them to book — tap one of the times above, or type the day and time that suits them (for example "today 5 PM"). Booking the visit is the goal of this chat.'
+          : 'If they ask a question instead, use action "answer": answer it, then gently ask them to answer the question above (do not list the options).')
         + (pending.slots ? `
-These are the ONLY available times. Today is ${pending.today}. Use "select" only when BOTH the day and the time the customer asked for match that option exactly (e.g. "tomorrow 4pm"). If they ask for a day or time that is not in the list (for example today, or a time not shown), use action "answer": say politely that this time is not available and ask them to pick one of the times shown. Never pick a different day or time for them.` : '')
-      : 'The customer has finished the guided conversation. Answer their questions with action "answer".',
+Use "select" only when BOTH the day and the time the customer asked for match that option exactly (e.g. "tomorrow 4pm"). Never pick a different day or time for them.` : '')
+      : 'The customer has finished the guided conversation. Answer their questions with action "answer". If they show interest in a product or project, end by inviting them to book a visit: they can type the day and time they prefer (for example "Saturday 11 AM"). If they ask to visit or book at a specific day and time (in any language), set "requested_time" to it as "YYYY-MM-DD HH:MM" (24-hour, local time; 1–8 without AM/PM mean PM). Today is ' + todayLabel(offset) + '.',
     '',
-    'Respond with JSON only: {"action": "answer" | "select" | "handoff", "option_id": string or null, "reply": string, "item_ids": string[], "send_document": boolean}.',
+    booking ? `ALREADY BOOKED: the customer has a confirmed ${booking}. Do not ask them to book that again; mention it when relevant (e.g. "You're booked for … 👍"). They can ask to reschedule or cancel.` : '',
+    '',
+    'Respond with JSON only: {"action": "answer" | "select" | "handoff", "option_id": string or null, "reply": string, "item_ids": string[], "send_document": boolean, "requested_time": "YYYY-MM-DD HH:MM" or null}.',
   ].filter((l) => l !== '').join('\n');
 }
 
@@ -96,9 +108,9 @@ const turnText = (t) => {
  * pending: { question, options: [{ id, title }] } while a step waits for an answer, else null.
  * Returns { action, optionId, reply } or null if the AI is unavailable or returned nonsense.
  */
-export async function aiDecide(env, { tenant, aiCfg, pending, history, catalog = [], customerPlace = null }) {
+export async function aiDecide(env, { tenant, aiCfg, pending, history, catalog = [], customerPlace = null, language = null, booking = null }) {
   if (!env.AI) return null;
-  const messages = [{ role: 'system', content: systemPrompt(tenant, aiCfg, pending, catalog, customerPlace, env.SITE_UTC_OFFSET) }];
+  const messages = [{ role: 'system', content: systemPrompt(tenant, aiCfg, pending, catalog, customerPlace, env.SITE_UTC_OFFSET, language, booking) }];
   for (const t of history) messages.push({ role: t.direction === 'in' ? 'user' : 'assistant', content: turnText(t).slice(0, 1500) });
   if (messages[messages.length - 1].role !== 'user') return null;
 
@@ -118,10 +130,14 @@ export async function aiDecide(env, { tenant, aiCfg, pending, history, catalog =
   if (!out || !['answer', 'select', 'handoff'].includes(out.action)) return null;
   // Drop any link the business didn't give us (the model sometimes invents placeholder URLs).
   const known = messages[0].content;
-  const reply = String(out.reply || '')
+  let reply = String(out.reply || '')
     .replace(/(?:https?:\/\/|www\.)[^\s)]+/gi, (url) => (known.includes(url.replace(/[.,!?]+$/, '')) ? url : ''))
     .replace(/\s*\(\s*P\d{1,3}\s*\)|\bP\d{1,3}\b\s*[:\-–]?\s*/g, ' ') // internal product ids are never shown
     .replace(/\s+([.,!?])/g, '$1').replace(/:\s*$/, '.').replace(/[ \t]{2,}/g, ' ').trim().slice(0, 1000);
+  let shown = reply;
+  for (const o of pending?.options || []) if (o.id) shown = shown.split(o.id).join(o.title);
+  shown = shown.replace(/\b(?:SLOT|AREA|ITEM|OPT|LANG|LOC)_[A-Za-z0-9_]+\b|\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/g, '').replace(/\(\s*\)/g, '').replace(/\s+([,.!?])/g, '$1').replace(/[ \t]{2,}/g, ' ').trim();
+  reply = shown;
   const sendDocument = out.send_document === true && !!tenant.profile?.documentUrl;
   const optionId = out.option_id ? String(out.option_id) : null;
   if (out.action === 'select' && !(pending && pending.options.some((o) => o.id === optionId))) {
@@ -131,5 +147,6 @@ export async function aiDecide(env, { tenant, aiCfg, pending, history, catalog =
   // "P2" → the real item id; ignore anything that isn't in the list.
   const itemIds = (Array.isArray(out.item_ids) ? out.item_ids : [])
     .map((x) => catalog[Number(String(x).replace(/\D/g, '')) - 1]?._id).filter(Boolean).slice(0, 10);
-  return { action: out.action, optionId, reply, itemIds: [...new Set(itemIds)], sendDocument };
+  const requestedTime = /^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}$/.test(String(out.requested_time || '').trim()) ? String(out.requested_time).trim() : null;
+  return { action: out.action, optionId, reply, itemIds: [...new Set(itemIds)], sendDocument, requestedTime };
 }

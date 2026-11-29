@@ -1,4 +1,4 @@
-/* Agent Desk — WhatsApp for every business. Vanilla JS dashboard served by the Cloudflare Worker. */
+/* Bluxury WhatsApp AI — dashboard app (phone, tablet, desktop), served by the Cloudflare Worker. */
 (() => {
   'use strict';
 
@@ -29,8 +29,12 @@
     sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
     building: '<rect x="4" y="2" width="16" height="20" rx="2"/><path d="M9 22v-4h6v4M8 6h.01M12 6h.01M16 6h.01M8 10h.01M12 10h.01M16 10h.01M8 14h.01M12 14h.01M16 14h.01"/>',
     activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+    wallet: '<path d="M19 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3"/><path d="M21 8h-6a3 3 0 0 0 0 6h6z"/><circle cx="16" cy="11" r=".8"/>',
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
     menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+    bellOff: '<path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7M10.3 21a1.94 1.94 0 0 0 3.4 0M2 2l20 20"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
     moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
@@ -169,7 +173,7 @@
     unreadChats: 0, live: null, route: { page: 'overview', arg: null }, inbox: null, builder: null, profileDraft: null, aiDraft: null,
   };
   const isAdmin = () => state.auth?.role === 'admin';
-  const getKey = () => store.get(KEY_STORAGE, sessionStorage);
+  const getKey = () => store.get(KEY_STORAGE, sessionStorage) || store.get(KEY_STORAGE);
   const bizName = () => state.tenant?.profile?.displayName || state.tenant?.businessName || '';
 
   async function authFetch(url, opts = {}) {
@@ -207,8 +211,11 @@
   async function api(method, url, body) {
     const opts = { method };
     if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers = { 'Content-Type': 'application/json' }; }
+    const tid = state.tenantId;
     const res = await authFetch(API + url, opts);
     const data = await res.json().catch(() => ({}));
+    // Answer for a business that is no longer open (switched meanwhile): drop it so it never lands on the new one.
+    if (tid && tid !== state.tenantId && url.includes(`/${tid}`)) return new Promise(() => {});
     if (!res.ok) { const err = new Error(data.error || `Request failed (${res.status})`); err.data = data; err.status = res.status; throw err; }
     return data;
   }
@@ -243,40 +250,498 @@
   // ============================================================
   // Session
   // ============================================================
+  let pendingKey = null; // the key of a sign-in that is waiting for its 2-step code
+  /** Back to step 1 of sign-in (key), e.g. after signing out or signing in. */
+  function resetLoginForm() {
+    $('#code-field').hidden = true; $('#login-code').value = '';
+    $('#api-key').required = true; $('#api-key').closest('.field').hidden = false;
+  }
   function showLogin(message = '') {
+    pendingKey = null; resetLoginForm();
+    hideSplash();
     $('#shell').hidden = true; $('#login').hidden = false;
     $('#login-error').textContent = message;
     setTimeout(() => $('#api-key').focus(), 50);
   }
   function signOut(message = '') {
-    store.set(KEY_STORAGE, null, sessionStorage);
+    if (state.auth) pushForget(); // this device stops getting this account's notifications
+    store.set(KEY_STORAGE, null, sessionStorage); store.set(KEY_STORAGE, null);
     state.auth = null;
     disconnectLive();
     showLogin(message);
   }
+  // Sign in: the key (and the 2-step code, when the key has it) is exchanged for a session; the key itself is not stored.
   $('#login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const key = $('#api-key').value.trim();
+    const key = $('#api-key').value.trim() || pendingKey;
     if (!key) return;
-    store.set(KEY_STORAGE, key, sessionStorage);
-    $('#api-key').value = ''; $('#login-error').textContent = '';
-    await startSession();
+    // Installed apps stay signed in (like any app: 30 days); untick on a shared computer (12 hours).
+    const remember = $('#remember-me')?.checked !== false;
+    const code = $('#login-code').value.trim();
+    const btn = e.submitter || $('#login-form button[type=submit]'); btn.disabled = true;
+    try {
+      const res = await fetch('/auth/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, code: code || undefined, remember }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.needsCode) {
+          // Step 2: the key is remembered for this attempt; its box steps aside while the code is entered.
+          pendingKey = key; $('#code-field').hidden = false; $('#api-key').value = ''; $('#api-key').required = false;
+          $('#api-key').closest('.field').hidden = true; $('#login-code').value = ''; setTimeout(() => $('#login-code').focus(), 30);
+        }
+        $('#login-error').textContent = data.error || 'Could not sign in.';
+        return;
+      }
+      pendingKey = null; resetLoginForm();
+      store.set(KEY_STORAGE, null, sessionStorage); store.set(KEY_STORAGE, null);
+      store.set(KEY_STORAGE, data.token, remember ? localStorage : sessionStorage);
+      $('#api-key').value = ''; $('#login-error').textContent = '';
+      await startSession();
+    } catch { $('#login-error').textContent = 'No connection. Please try again.'; }
+    finally { btn.disabled = false; }
   });
   $('#logout').addEventListener('click', () => { log('Signed out.'); signOut(); });
   $('#menu-btn').addEventListener('click', () => $('#shell').classList.toggle('nav-open'));
+
+  // ---- Splash (opening screen) ----
+  const splashStart = Date.now();
+  function hideSplash() {
+    const el = $('#splash'); if (!el || el.classList.contains('out')) return;
+    // A short, calm opening in the installed app; instant in a browser tab.
+    const min = matchMedia('(display-mode: standalone)').matches || navigator.standalone ? 1500 : 300;
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 450); }, Math.max(0, min - (Date.now() - splashStart)));
+  }
+
+  // ---- App features (shown on sign-in, in the menu and when installing) ----
+  const FEATURES = [
+    ['chat', 'Live WhatsApp inbox', 'Every chat appears the moment it happens. Reply, send photos and take over from the bot any time.'],
+    ['sparkle', 'AI assistant, 24×7', 'Answers prices, timings and FAQs — even voice notes — from your own business details, on the hours you choose.'],
+    ['layers', 'Flow Builder', 'Ready-made conversations for your industry. Change every question, button and reply.'],
+    ['image', 'Products & services', 'Photos with names and prices that the bot and AI send to customers.'],
+    ['calendar', 'Bookings & time slots', 'Customers pick a time; every confirmed booking lands in one list you can export.'],
+    ['megaphone', 'Broadcast offers', 'Send approved offers to a CSV list or numbers you type in — with delivery tracking.'],
+    ['users', 'Leads & follow-up', 'Every customer with status, answers and history. Filter, search and export.'],
+    ['bell', 'Instant notifications', 'New messages, bookings and customers who need a person — on your phone, even when the app is closed.'],
+    ['shield', 'Private & secure', 'Your own key, encrypted WhatsApp access, opt-outs respected automatically.'],
+    ['download', 'Works like an app', 'Install on Android, iPhone, tablet or computer. Opens full screen from your home screen.'],
+  ];
+  const featureHtml = (cls = 'hero-feature') => FEATURES.map(([ic, t, d]) => `<div class="${cls}"><span class="dot">${icon(ic)}</span><div><strong>${t}</strong>${d}</div></div>`).join('');
+  if ($('#hero-features')) $('#hero-features').innerHTML = featureHtml();
+  function showFeatures() {
+    $('#shell').classList.remove('nav-open');
+    modal(`<div class="features-head" role="img" aria-label="Bluxury WhatsApp AI"><div class="brand-tag">WhatsApp AI</div><p>Everything in the app</p></div>
+      <div class="card-body feature-list">${featureHtml('feature-row')}</div>
+      <div class="modal-foot">${isInstalled() || !canOfferInstall() ? '' : '<button class="btn" id="feat-install">' + icon('download') + 'Install the app</button>'}<button class="btn primary" data-close>Close</button></div>`, {
+      onMount: (el, close) => el.querySelector('#feat-install')?.addEventListener('click', () => { close(); installApp(); }),
+    });
+  }
+  $('#features-side').addEventListener('click', showFeatures);
+
+  // ---- Phone notifications (Web Push) ----
+  const PUSH_KINDS = [
+    ['message', 'New customer messages', 'Someone writes to your WhatsApp number.'],
+    ['booking', 'New bookings', 'A customer confirms a booking or order.'],
+    ['handoff', 'Customer needs a person', 'The bot handed the chat to your team.'],
+    ['broadcast', 'Broadcast finished', 'How many were sent, and any that failed.'],
+  ];
+  const PUSH_ON_KEY = 'bluxury_push_on';
+  const PUSH_PREFS_KEY = 'bluxury_push_prefs';
+  state.push = { supported: false, on: false, endpoint: null, prefs: null, key: null, serverReady: false };
+  const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  const appleDevice = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const localPrefs = () => { try { return { message: true, booking: true, handoff: true, broadcast: true, ...JSON.parse(store.get(PUSH_PREFS_KEY) || '{}') }; } catch { return { message: true, booking: true, handoff: true, broadcast: true }; } };
+  const keyBytes = (b64) => { const s = b64.replace(/-/g, '+').replace(/_/g, '/'); const bin = atob(s + '='.repeat((4 - (s.length % 4)) % 4)); return Uint8Array.from(bin, (c) => c.charCodeAt(0)); };
+  function paintPushState() {
+    const on = state.push.on;
+    $('#notify-dot').hidden = on || !state.push.supported || !state.push.serverReady;
+    const b = $('#notify-btn'); if (b) { b.innerHTML = `${icon(on ? 'bell' : 'bellOff')}<i class="notify-dot" id="notify-dot" ${on || !state.push.supported || !state.push.serverReady ? 'hidden' : ''}></i>`; b.title = on ? 'Notifications are on' : 'Turn on notifications'; b.classList.toggle('on', on); }
+    const st = $('#notify-side-state'); if (st) { st.textContent = on ? 'On' : 'Off'; st.classList.toggle('on', on); }
+  }
+  async function currentSubscription() {
+    const reg = await navigator.serviceWorker.ready;
+    return reg.pushManager.getSubscription();
+  }
+  async function initPush() {
+    state.push.supported = pushSupported();
+    try {
+      const k = await api('GET', '/push/key');
+      state.push.serverReady = !!k.enabled; state.push.key = k.publicKey;
+    } catch { state.push.serverReady = false; }
+    await syncPush();
+    // A gentle one-time nudge after sign-in.
+    if (!state.push.on && state.push.supported && state.push.serverReady && Notification.permission !== 'denied' && !store.get('bluxury_push_nudged')) {
+      store.set('bluxury_push_nudged', '1');
+      setTimeout(() => toast('Get notified instantly', 'Tap to turn on notifications for new messages and bookings.', { kind: 'info', timeout: 12000, onClick: openNotifySheet }), 1500);
+    }
+  }
+  /**
+   * Runs on every open and every return to the app: makes sure this device is still connected for notifications.
+   * Repairs it silently when the phone/browser dropped or replaced the connection, or the server removed it.
+   */
+  let pushSyncAt = 0; let pushLostWarned = false;
+  async function syncPush() {
+    pushSyncAt = Date.now();
+    const p = state.push;
+    if (!p.supported || !p.serverReady || store.get(PUSH_ON_KEY) !== '1') { paintPushState(); return; }
+    if (Notification.permission !== 'granted') {
+      // Turned off in phone/browser settings since last time.
+      p.on = false; p.lost = true; paintPushState();
+      if (!pushLostWarned) { pushLostWarned = true; toast('Notifications are off on this device', 'They were turned off in your phone settings. Tap to fix.', { kind: 'warn', timeout: 15000, onClick: openNotifySheet }); }
+      return;
+    }
+    p.lost = false;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        // Server key changed, or the server dropped this device (address expired) → make a fresh connection.
+        const k = sub.options?.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+        const want = keyBytes(p.key);
+        const sameKey = !k || (k.length === want.length && k.every((x, i) => x === want[i]));
+        const known = sameKey && (await api('POST', '/push/status', { endpoint: sub.endpoint }).catch(() => ({ subscribed: true }))).subscribed;
+        if (!sameKey || !known) { await sub.unsubscribe().catch(() => {}); sub = null; }
+      }
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(p.key) });
+      const res = await api('POST', '/push/subscribe', { subscription: sub.toJSON(), prefs: localPrefs() });
+      Object.assign(p, { on: true, endpoint: sub.endpoint, prefs: res.prefs });
+    } catch { p.on = false; }
+    paintPushState();
+    if (p.on) checkDelivery();
+  }
+
+  // ---- Is this phone really getting alerts with the app closed? (measured by the server from real alerts) ----
+  const PUSH_TEST_KEY = 'bluxury_push_test_at';
+  const mins = (ms) => (ms >= 3600e3 ? `${Math.round(ms / 3600e3)} h` : ms >= 60e3 ? `${Math.round(ms / 60e3)} min` : `${Math.max(1, Math.round(ms / 1000))} s`);
+  async function fetchHealth() {
+    if (!state.push.on || !state.push.endpoint) return null;
+    try { state.push.health = (await api('POST', '/push/status', { endpoint: state.push.endpoint })).health || { state: 'unknown' }; } catch { /* keep last */ }
+    return state.push.health;
+  }
+  /** On open / return: if this phone held alerts back, say so once a day and show its exact fix. */
+  async function checkDelivery({ afterTest } = {}) {
+    let h = await fetchHealth(); if (!h) return;
+    // Alerts that waited while the app was closed usually arrive right now, as the app opens: give them a moment.
+    if (h.state === 'waiting') { await new Promise((r) => setTimeout(r, 8000)); h = (await fetchHealth()) || h; }
+    if (!state.push.device) state.push.device = await detectDevice();
+    const phoneName = DEVICES[state.push.device] || 'phone';
+    if (afterTest) {
+      if (h.state === 'ok' && h.at >= afterTest) toast('✓ Alerts work on this phone', 'The test arrived with the app closed. You’re all set — nothing more to do.', { timeout: 9000 });
+      else toast('Your phone held back the test alert', `Your ${phoneName} is stopping alerts while the app is closed. Tap for the 2-minute fix.`, { kind: 'error', timeout: 20000, onClick: openNotifySheet });
+      return;
+    }
+    if (!['blocked', 'late', 'waiting'].includes(h.state)) return;
+    const today = new Date().toDateString(); if (store.get('bluxury_push_warned') === today) return;
+    store.set('bluxury_push_warned', today);
+    if (h.state === 'late') toast('An alert reached this phone late', `It arrived ${mins(h.delayMs)} after it was sent. If the phone had internet, tap to check its settings.`, { kind: 'warn', timeout: 15000, onClick: openNotifySheet });
+    else toast('Alerts only arrive when you open the app', `Your ${phoneName} is holding them back while the app is closed. Tap for the 2-minute fix.`, { kind: 'error', timeout: 20000, onClick: openNotifySheet });
+  }
+  // Coming back to the app: finish a closed-app test, and re-check the connection (at most every 10 minutes).
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !state.auth || !state.push.key) return;
+    const t = Number(store.get(PUSH_TEST_KEY) || 0);
+    if (t && Date.now() - t > 35e3) { store.set(PUSH_TEST_KEY, ''); if (Date.now() - t < 6 * 3600e3) { setTimeout(() => checkDelivery({ afterTest: t }), 2500); return; } }
+    if (Date.now() - pushSyncAt > 10 * 60e3) syncPush();
+  });
+  async function pushEnable() {
+    if (appleDevice() && !isInstalled()) throw new Error('On iPhone and iPad, install the app first (Share → Add to Home Screen), open it from your home screen, then turn notifications on.');
+    if (!state.push.supported) throw new Error('This browser does not support notifications. Use Chrome, Edge, Firefox or Safari 16.4+.');
+    if (!state.push.serverReady) throw new Error('Notifications are not set up on the server yet.');
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') throw new Error(perm === 'denied' ? 'Notifications are blocked for this site. Allow them in your browser or phone settings, then try again.' : 'Notifications were not allowed.');
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(state.push.key) });
+    const res = await api('POST', '/push/subscribe', { subscription: sub.toJSON(), prefs: localPrefs() });
+    store.set(PUSH_ON_KEY, '1');
+    Object.assign(state.push, { on: true, endpoint: sub.endpoint, prefs: res.prefs });
+    paintPushState();
+  }
+  async function pushDisable() {
+    store.set(PUSH_ON_KEY, '0');
+    try {
+      const sub = await currentSubscription();
+      if (sub) { await api('POST', '/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe().catch(() => {}); }
+    } finally { Object.assign(state.push, { on: false, endpoint: null }); paintPushState(); }
+  }
+  /** On sign-out: this device stops receiving this account's notifications (sign in again to get them back). */
+  function pushForget() {
+    if (!state.push?.on || !state.push.endpoint) return;
+    api('POST', '/push/unsubscribe', { endpoint: state.push.endpoint }).catch(() => {});
+    state.push.on = false; paintPushState();
+  }
+  async function savePushPrefs(prefs) {
+    store.set(PUSH_PREFS_KEY, JSON.stringify(prefs));
+    if (!state.push.on) return;
+    const sub = await currentSubscription();
+    if (sub) { const res = await api('POST', '/push/subscribe', { subscription: sub.toJSON(), prefs }); state.push.prefs = res.prefs; }
+  }
+  // ---- "Always get alerts, even when the app is closed": exact steps for each kind of phone ----
+  // Phones (not the app) decide whether a closed app may receive alerts and pop them at the top. Each brand hides it differently.
+  const DEVICES = {
+    iphone: 'iPhone / iPad', samsung: 'Samsung', xiaomi: 'Xiaomi / Redmi / POCO', oppo: 'OPPO / Realme / OnePlus',
+    vivo: 'vivo / iQOO', huawei: 'Huawei / Honor', stock: 'Google Pixel / Motorola / Nokia / other Android', computer: 'Computer (Windows / Mac)',
+  };
+  const PUSH_DEVICE_KEY = 'bluxury_push_device';
+  function guessDevice(model = '') {
+    const ua = navigator.userAgent; const m = `${model} ${ua}`;
+    if (appleDevice()) return 'iphone';
+    if (!/Android/i.test(ua)) return 'computer';
+    if (/\bSM-|Samsung|Galaxy/i.test(m)) return 'samsung';
+    if (/Redmi|POCO|Xiaomi|\bMi \d|\bM\d{4}[A-Z]|\b2[0-4]\d{6}[A-Z]{1,4}\b|\b2[0-4]\d{3}[A-Z0-9]{3,6}\b/i.test(m)) return 'xiaomi';
+    if (/\bCPH\d|\bRMX\d|OnePlus|\b(IN|LE|KB|NE|PH|PJ|GM|HD)\d{4}\b|OPPO|realme/i.test(m)) return 'oppo';
+    if (/vivo|\bV2\d{3}|\bI2\d{3}|iQOO/i.test(m)) return 'vivo';
+    if (/HUAWEI|HONOR|\b[A-Z]{3}-[A-Z]{1,3}\d{1,2}\b/.test(m)) return 'huawei';
+    return 'stock';
+  }
+  /** Detects the phone brand (Chrome on Android shares the model name only when asked). */
+  async function detectDevice() {
+    const saved = store.get(PUSH_DEVICE_KEY); if (saved && DEVICES[saved]) return saved;
+    let model = '';
+    try { if (navigator.userAgentData?.getHighEntropyValues) model = (await navigator.userAgentData.getHighEntropyValues(['model'])).model || ''; } catch { /* not shared */ }
+    return guessDevice(model);
+  }
+  const iosVersion = () => { const m = navigator.userAgent.match(/OS (\d+)_(\d+)/); return m ? Number(m[1]) + Number(m[2]) / 100 : null; };
+  function deviceGuide(dev, collapsed = false) {
+    const demo = `<div class="demo"><img src="/icon-192.png" alt="" /><div><b>Ravi Kumar</b><span>Hi, is the 2BHK still available?</span></div></div>`;
+    const popup = (alert = 'Default / Alerting', pop = 'Pop on screen') => `<li><b>Pop at the top:</b> tap <b>Send a test notification</b>, pull down the notification bar, <b>long-press</b> the Bluxury notification → <b>⚙ Settings</b> → choose <b>${alert}</b> (not Silent) and turn on <b>${pop}</b>, <b>Lock screen</b> and <b>Sound</b>.</li>`;
+    const lock = '<li><b>Keep it from being closed:</b> open recent apps, long-press (or swipe down on) the <b>Chrome</b> card → tap the <b>🔒 lock</b>. Don’t use “Clear all”, cleaner or booster apps on Chrome.</li>';
+    const chromeNote = '<p class="small muted" style="margin:8px 0 0">The app runs on <b>Chrome</b>, so Chrome must be allowed to work in the background — that’s what lets alerts arrive when the app is closed.</p>';
+    const steps = {
+      iphone: (() => {
+        const v = iosVersion();
+        return `${v && v < 16.4 ? `<div class="banner red">${icon('alert')}<div>This iPhone runs iOS ${String(v).replace('.', '.')}. Notifications need <b>iOS 16.4 or newer</b>: <b>Settings → General → Software Update</b>.</div></div>` : ''}
+        <ol>
+          <li><b>Use the Home Screen app:</b> in <b>Safari</b>, tap <b>Share</b> → <b>Add to Home Screen</b>. Always open Bluxury AI from that icon (not from Safari), then turn notifications on here.</li>
+          <li><b>Settings → Notifications → Bluxury AI:</b> turn on <b>Allow Notifications</b>, <b>Time Sensitive</b>, <b>Sounds</b>; tick <b>Lock Screen</b>, <b>Notification Centre</b>, <b>Banners</b>; set <b>Banner Style → Persistent</b>.</li>
+          <li><b>Settings → Notifications → Scheduled Summary:</b> keep it <b>off</b> (or leave Bluxury AI out of it) — otherwise alerts are held back and delivered later.</li>
+          <li><b>Focus / Do Not Disturb:</b> Settings → Focus → each focus → <b>Apps → Add Bluxury AI</b> to the allowed list.</li>
+          <li><b>Don’t delete the Home Screen icon</b> — removing it turns notifications off. Closing it from the app switcher is fine.</li>
+        </ol>`;
+      })(),
+      samsung: `<ol>
+          <li><b>Settings → Apps → Chrome → Battery</b> → <b>Unrestricted</b>. Do the same for <b>Bluxury AI</b>.</li>
+          <li><b>Settings → Battery → Background usage limits</b> → turn <b>off</b> “Put unused apps to sleep”, and add <b>Chrome</b> and <b>Bluxury AI</b> to <b>Never sleeping apps</b>.</li>
+          <li><b>Settings → Notifications → App notifications</b> → turn on <b>Chrome</b> and <b>Bluxury AI</b>.</li>
+          ${popup('Alert', 'Pop-up / Show as pop-up')}${lock}</ol>`,
+      xiaomi: `<ol>
+          <li><b>Settings → Apps → Manage apps → Chrome</b> → turn on <b>Autostart</b>.</li>
+          <li>Same screen → <b>Battery saver</b> → <b>No restrictions</b>. Do the same for <b>Bluxury AI</b>.</li>
+          <li>Same screen → <b>Notifications</b> → turn on <b>Show notifications</b>, <b>Floating notifications</b>, <b>Lock screen notifications</b>, <b>Sound</b>.</li>
+          <li><b>Settings → Battery</b> → keep <b>Ultra battery saver</b> off.</li>
+          ${lock}</ol>`,
+      oppo: `<ol>
+          <li><b>Settings → Apps → App management → Chrome → Battery usage</b> → turn on <b>Allow background activity</b>, <b>Allow auto launch</b> (and <b>Allow foreground activity</b>).</li>
+          <li><b>Settings → Battery</b> → keep <b>Power saving</b> / <b>Super power saving</b> off; under <b>More settings</b> turn off <b>Optimise battery use</b> for Chrome.</li>
+          <li><b>Settings → Notifications & status bar → Chrome</b> and <b>Bluxury AI</b> → turn on <b>Banners</b> / <b>Floating notifications</b>, <b>Lock screen</b>, <b>Ring</b>.</li>
+          ${lock}</ol>`,
+      vivo: `<ol>
+          <li><b>Settings → Battery → Background power consumption management → Chrome</b> → <b>Allow</b> (or <b>Don’t restrict</b>).</li>
+          <li><b>Settings → Apps → Autostart</b> (i Manager → App manager → Autostart) → turn on <b>Chrome</b>.</li>
+          <li><b>Settings → Notifications & status bar → Chrome</b> and <b>Bluxury AI</b> → turn on <b>Banners / Floating notifications</b>, <b>Lock screen</b>, <b>Sound</b>.</li>
+          ${lock}</ol>`,
+      huawei: `<div class="banner amber">${icon('info')}<div>Huawei phones made <b>without Google services</b> (most from 2020 on) can’t receive web-app alerts at all. Use your <b>WhatsApp team alert number</b> for bookings and hand-overs on those phones. Honor phones with Google Play work normally.</div></div>
+        <ol>
+          <li><b>Settings → Battery → App launch → Chrome</b> → <b>Manage manually</b> → turn on <b>Auto-launch</b>, <b>Secondary launch</b> and <b>Run in background</b>.</li>
+          <li><b>Settings → Notifications → Chrome</b> → turn on <b>Allow notifications</b>, <b>Banners</b>, <b>Lock screen</b>.</li>
+          ${lock}</ol>`,
+      stock: `<ol>
+          <li><b>Settings → Apps → Chrome → App battery usage</b> (or Battery) → <b>Unrestricted</b>. Do the same for <b>Bluxury AI</b>.</li>
+          <li><b>Settings → Apps → Chrome → Notifications</b> → turn <b>on</b>; do the same for <b>Bluxury AI</b>.</li>
+          ${popup()}
+          <li>Keep <b>Battery Saver</b> off, and allow Bluxury AI in <b>Do Not Disturb → Apps</b> if you use it.</li></ol>`,
+      computer: `<ol>
+          <li>Alerts arrive while the browser is running — even with this tab closed. <b>Chrome / Edge:</b> Settings → System → turn on <b>Continue running background apps when closed</b>.</li>
+          <li><b>Windows:</b> Settings → System → Notifications → turn on <b>Chrome / Edge</b>, and turn off <b>Do not disturb</b>. <b>Mac:</b> System Settings → Notifications → your browser → <b>Allow</b>, style <b>Alerts</b>.</li></ol>`,
+    };
+    const body = `
+        <p class="small muted" style="margin:0 0 6px">Detected: <b>${DEVICES[dev]}</b> · <a href="#" id="dev-change">Not this phone?</a></p>
+        <select id="dev-pick" class="input" style="min-height:36px;margin-bottom:8px" hidden>${Object.entries(DEVICES).map(([k, v]) => `<option value="${k}" ${k === dev ? 'selected' : ''}>${v}</option>`).join('')}</select>
+        <span class="small">Do this once on this phone — it stays set:</span>
+        ${steps[dev] || steps.stock}
+        ${!['iphone', 'computer'].includes(dev) ? chromeNote : ''}
+        ${dev !== 'computer' ? demo : ''}`;
+    // Working already → keep the steps folded away.
+    if (collapsed) return `<details class="popup-help device-guide"><summary><strong>Setup steps for your ${DEVICES[dev]}</strong></summary>${body}</details>`;
+    return `<div class="popup-help device-guide"><strong class="t">${icon('bell')}Fix it on your ${DEVICES[dev]}</strong>${body}</div>`;
+  }
+  /** What the server measured for this device, in plain words. */
+  function healthBanner(h, dev) {
+    const name = DEVICES[dev] || 'phone';
+    switch (h?.state) {
+      case 'ok': return `<div class="banner green">${icon('check')}<div><strong>Working on this phone.</strong> The last alert with the app closed arrived in ${mins(h.delayMs || 0)}. Nothing to set up.</div></div>`;
+      case 'blocked': return `<div class="banner red">${icon('alert')}<div><strong>Your ${esc(name)} is holding alerts back.</strong> They only arrive when you open the app (the last one was ${mins(h.delayMs)} late). Do the steps below once, then tap <b>Test with the app closed</b>.</div></div>`;
+      case 'late': return `<div class="banner amber">${icon('alert')}<div><strong>The last alert arrived ${mins(h.delayMs)} late.</strong> If the phone had internet then, your ${esc(name)} is holding alerts back — do the steps below once.</div></div>`;
+      case 'waiting': return `<div class="banner amber">${icon('alert')}<div><strong>An alert sent ${mins(h.delayMs)} ago hasn’t reached this phone yet.</strong> Your ${esc(name)} may be blocking alerts while the app is closed — do the steps below once.</div></div>`;
+      default: return `<div class="banner blue">${icon('info')}<div><strong>Not checked on this phone yet.</strong> Tap <b>Test with the app closed</b> — the app will tell you if this phone needs any setting changed.</div></div>`;
+    }
+  }
+  function openNotifySheet() {
+    $('#shell').classList.remove('nav-open');
+    const draw = (el, close) => {
+      const p = state.push; const prefs = p.prefs || localPrefs();
+      const blocked = 'Notification' in window && Notification.permission === 'denied';
+      const iosNeedsInstall = appleDevice() && !isInstalled();
+      el.querySelector('.modal').innerHTML = `
+        <div class="card-head"><span class="section-icon">${icon('bell')}</span><div><h2>Notifications</h2><p>${p.on ? 'On for this device' : 'Off on this device'}</p></div><span class="spacer"></span><button class="btn icon ghost" data-close aria-label="Close">${icon('x')}</button></div>
+        <div class="card-body stack">
+          ${iosNeedsInstall ? `<div class="banner amber">${icon('info')}<div><strong>iPhone / iPad:</strong> install the app first — tap <strong>Share</strong> → <strong>Add to Home Screen</strong>, open Bluxury AI from your home screen, then turn notifications on here.</div></div>` : ''}
+          ${blocked ? `<div class="banner red">${icon('alert')}<div>Notifications are <strong>blocked</strong> for this site. Allow them in your ${appleDevice() ? 'iPhone Settings → Notifications → Bluxury AI' : 'browser’s site settings (the lock icon next to the address)'} and come back.</div></div>` : ''}
+          ${!p.serverReady ? `<div class="banner amber">${icon('info')}<div>Notifications are being set up on the server. Please try again shortly.</div></div>` : ''}
+          <div class="notify-main ${p.on ? 'on' : ''}">
+            <span class="section-icon">${icon(p.on ? 'bell' : 'bellOff', 'lg')}</span>
+            <div class="grow"><strong>${p.on ? 'Notifications are on' : 'Get notified instantly'}</strong><p class="muted small">${p.on ? 'You’ll get them on this device even when the app is closed.' : 'New messages and bookings arrive on this device, even when the app is closed.'}</p></div>
+            <button class="btn ${p.on ? '' : 'primary'}" id="push-toggle" ${(!p.on && (blocked || iosNeedsInstall || !p.serverReady)) ? 'disabled' : ''}>${p.on ? 'Turn off' : 'Turn on'}</button>
+          </div>
+          <div id="push-err"></div>
+          <div class="stack" style="gap:2px">
+            <strong class="small muted" style="text-transform:uppercase;letter-spacing:.06em">Notify me about</strong>
+            ${PUSH_KINDS.map(([k, t, d]) => `<label class="notify-pref"><div class="grow"><strong>${t}</strong><small>${d}</small></div><span class="switch"><input type="checkbox" data-pk="${k}" ${prefs[k] !== false ? 'checked' : ''} /><span class="track"></span></span></label>`).join('')}
+          </div>
+          ${p.on ? `<div class="row wrap" style="gap:8px"><button class="btn" id="push-test">${icon('send')}Send a test notification</button><button class="btn primary" id="push-test-closed">${icon('bell')}Test with the app closed</button></div>
+          <div id="push-closed-help"></div>` : ''}
+          ${p.on ? `<div id="push-health">${healthBanner(p.health, p.device || guessDevice())}</div>` : ''}
+          <div id="dev-guide"></div>
+          <p class="hint">Each phone or computer is turned on separately. ${isAdmin() ? 'As admin you get notifications for every business.' : ''}</p>
+        </div>`;
+      hydrateIcons(el);
+      el.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', close));
+      const err = (m) => { el.querySelector('#push-err').innerHTML = m ? `<div class="banner red">${icon('alert')}<div>${esc(m)}</div></div>` : ''; };
+      el.querySelector('#push-toggle')?.addEventListener('click', async (e) => {
+        const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="spinner"></span>';
+        try {
+          if (state.push.on) { await pushDisable(); toast('Notifications off', 'This device will not get notifications.'); }
+          else { await pushEnable(); toast('Notifications on', 'You’ll be notified about new messages and bookings.'); }
+          draw(el, close);
+        } catch (x) { err(x.message); b.disabled = false; b.textContent = state.push.on ? 'Turn off' : 'Turn on'; }
+      });
+      el.querySelectorAll('[data-pk]').forEach((c) => c.addEventListener('change', async () => {
+        const prefs = { ...localPrefs() }; el.querySelectorAll('[data-pk]').forEach((x) => { prefs[x.dataset.pk] = x.checked; });
+        try { await savePushPrefs(prefs); } catch (x) { err(x.message); }
+      }));
+      const paintGuide = (dev) => {
+        state.push.device = dev; const g = el.querySelector('#dev-guide'); if (!g) return;
+        const hb = el.querySelector('#push-health'); if (hb) { hb.innerHTML = healthBanner(state.push.health, dev); hydrateIcons(hb); }
+        g.innerHTML = deviceGuide(dev, state.push.on && state.push.health?.state === 'ok'); hydrateIcons(g);
+        g.querySelector('#dev-change')?.addEventListener('click', (ev) => { ev.preventDefault(); g.querySelector('#dev-pick').hidden = false; ev.target.closest('p').hidden = true; });
+        g.querySelector('#dev-pick')?.addEventListener('change', (ev) => { store.set(PUSH_DEVICE_KEY, ev.target.value); paintGuide(ev.target.value); });
+      };
+      paintGuide(state.push.device || guessDevice());
+      if (!state.push.device) detectDevice().then((d) => paintGuide(d));
+      if (state.push.on) fetchHealth().then(() => paintGuide(state.push.device || guessDevice()));
+      el.querySelector('#push-test-closed')?.addEventListener('click', async (e) => {
+        const b = e.currentTarget; b.disabled = true;
+        try {
+          await api('POST', '/push/test', { endpoint: state.push.endpoint, delay: 30 });
+          store.set(PUSH_TEST_KEY, String(Date.now()));
+          el.querySelector('#push-closed-help').innerHTML = `<div class="banner green">${icon('check')}<div><strong>Now close the app completely</strong> (swipe it away from recent apps) and <strong>lock the phone</strong>. Wait about a minute, then open the app again — it will tell you whether this phone works or what to change.</div></div>`;
+          hydrateIcons(el.querySelector('#push-closed-help'));
+        } catch (x) { err(x.message); } finally { setTimeout(() => { b.disabled = false; }, 30000); }
+      });
+      el.querySelector('#push-test')?.addEventListener('click', async (e) => {
+        const b = e.currentTarget; b.disabled = true;
+        try {
+          await api('POST', '/push/test', { endpoint: state.push.endpoint });
+          toast('Test sent', document.visibilityState === 'visible' ? 'It should appear in a moment.' : '');
+        } catch (x) { err(x.message); } finally { b.disabled = false; }
+      });
+    };
+    modal('', { onMount: draw });
+  }
+  navigator.serviceWorker?.startMessages?.();
+  $('#notify-btn').addEventListener('click', openNotifySheet);
+  $('#notify-side').addEventListener('click', openNotifySheet);
+  // Notification tapped while the app is open: go straight to that chat / page.
+  navigator.serviceWorker?.addEventListener('message', async (e) => {
+    const d = e.data || {};
+    // Background script asks before skipping a message notification: answer only if really on screen.
+    if (d.type === 'push-check') { e.ports?.[0]?.postMessage({ awake: document.visibilityState === 'visible', onScreen: document.visibilityState === 'visible' && document.hasFocus() && !!state.auth && state.route.page === 'inbox' && state.inbox?.active === d.phone }); return; }
+    if (d.type !== 'open' || !state.auth) return;
+    if (d.tenantId && isAdmin() && d.tenantId !== state.tenantId && state.tenants.some((t) => t._id === d.tenantId)) await selectTenant(d.tenantId, { silent: true });
+    location.hash = (d.url || '/#/overview').replace(/^\/?/, '').replace(/^[^#]*/, '');
+    if (location.hash === '') location.hash = '#/overview';
+  });
+
+  // ---- Install as an app ----
+  const isInstalled = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || navigator.standalone === true || document.referrer.startsWith('android-app://');
+  let installPrompt = null;
+  let installedHere = false; // the app is already installed on this device (we're just in a browser tab)
+  const INSTALL_BTNS = ['#install-top', '#install-side', '#install-login'];
+  // Chrome/Edge (Android, Windows, Mac) can install with one tap, but only once they offer it (after the person has
+  // used the page a little). There the button appears only when that is ready, so a tap always opens the real install
+  // window. Browsers that never offer it (iPhone Safari, Firefox) keep the button, which shows that device's steps.
+  const browserInstalls = 'onbeforeinstallprompt' in window;
+  /** Is there an install to offer right now? (used by the App features window too) */
+  function canOfferInstall() { return !installedHere && (!browserInstalls || !!installPrompt); }
+  const showInstall = (on) => INSTALL_BTNS.forEach((id) => { const b = $(id); if (b) b.hidden = !on || installedHere || (browserInstalls && !installPrompt); });
+  showInstall(!isInstalled());
+  addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; installedHere = false; showInstall(!isInstalled()); });
+  addEventListener('appinstalled', () => { installPrompt = null; installedHere = true; showInstall(false); toast('App installed ✓', 'Open Bluxury AI from your home screen or desktop.'); });
+  matchMedia('(display-mode: standalone)').addEventListener?.('change', () => showInstall(!isInstalled()));
+  // Chrome/Edge can tell whether this app is already installed on this device: then there is nothing to install.
+  (async () => {
+    try {
+      const apps = await navigator.getInstalledRelatedApps?.();
+      if (apps?.some((x) => x.platform === 'webapp')) { installedHere = true; showInstall(false); }
+    } catch { /* not supported: keep the buttons */ }
+  })();
+  /** Chrome offers the install window a moment after the page loads; wait for it briefly instead of showing steps. */
+  const waitForInstallPrompt = (ms = 3000) => (installPrompt ? Promise.resolve() : new Promise((done) => {
+    const t = setTimeout(done, ms);
+    addEventListener('beforeinstallprompt', () => { clearTimeout(t); setTimeout(done, 0); }, { once: true });
+  }));
+  async function installApp(e) {
+    $('#shell').classList.remove('nav-open');
+    const btn = e?.currentTarget; const label = btn?.innerHTML;
+    if (!installPrompt && btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; }
+    await waitForInstallPrompt();
+    if (btn) { btn.disabled = false; btn.innerHTML = label; }
+    if (installPrompt) {
+      installPrompt.prompt(); // the browser's own "Install Bluxury WhatsApp AI?" window
+      const { outcome } = await installPrompt.userChoice.catch(() => ({}));
+      if (outcome === 'accepted') { installPrompt = null; installedHere = true; showInstall(false); }
+      return;
+    }
+    if (installedHere) {
+      modal(`<div class="card-head"><span class="section-icon">${icon('check')}</span><div><h2>Already installed</h2><p>Bluxury WhatsApp AI is installed on this device.</p></div></div>
+        <div class="card-body"><p>Open <strong>Bluxury AI</strong> from your home screen, app list or desktop. In Chrome you can also click the <strong>Open in app</strong> icon at the right of the address bar.</p></div>
+        <div class="modal-foot"><button class="btn primary" data-close>OK</button></div>`);
+      return;
+    }
+    // No install prompt from the browser (iPhone/iPad, Firefox, or Chrome not ready yet): show the steps.
+    const ua = navigator.userAgent;
+    const ios = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const android = /Android/.test(ua);
+    const steps = ios
+      ? ['Open this page in <strong>Safari</strong>.', 'Tap the <strong>Share</strong> button (square with an arrow).', 'Tap <strong>Add to Home Screen</strong>, then <strong>Add</strong>.']
+      : android
+        ? ['Open this page in <strong>Chrome</strong>.', 'Tap the <strong>⋮</strong> menu at the top right.', 'Tap <strong>Add to Home screen</strong> → <strong>Install</strong> (or <strong>Install app</strong>).']
+        : ['Use <strong>Chrome</strong> or <strong>Edge</strong>.', 'Click the <strong>install icon</strong> (a screen with an arrow) at the right end of the address bar — or open the <strong>⋮</strong> menu → <strong>Cast, save and share</strong> → <strong>Install page as app</strong>.', 'Click <strong>Install</strong>.'];
+    modal(`<div class="card-head"><span class="section-icon">${icon('download')}</span><div><h2>Install Bluxury WhatsApp AI</h2><p>Use it like an app, straight from your ${ios || android ? 'home screen' : 'desktop'}.</p></div></div>
+      <div class="card-body"><ol class="install-steps">${steps.map((x) => `<li>${x}</li>`).join('')}</ol></div>
+      <div class="modal-foot"><button class="btn primary" data-close>Got it</button></div>`);
+  }
+  INSTALL_BTNS.forEach((id) => $(id)?.addEventListener('click', installApp));
   $('#shell').addEventListener('click', (e) => { if (e.target === $('#shell')) $('#shell').classList.remove('nav-open'); });
 
   async function startSession() {
     try { ({ auth: state.auth } = await api('GET', '/tenants/me')); }
     catch (err) { if (err.message !== 'Not signed in') showLogin(err.message); return; }
     $('#login').hidden = true; $('#shell').hidden = false;
-    $('#me-name').textContent = isAdmin() ? 'Administrator' : state.auth.businessName;
-    $('#me-role').textContent = isAdmin() ? 'All businesses' : 'Business account';
-    $('#me-avatar').outerHTML = avatar(isAdmin() ? 'Admin' : state.auth.businessName, 'me').replace('class="avatar ', 'id="me-avatar" class="avatar ');
+    const who = state.auth.memberName || (isAdmin() ? 'Administrator' : state.auth.businessName);
+    $('#me-name').textContent = who;
+    $('#me-role').textContent = state.auth.memberName ? `${state.auth.memberRole === 'agent' ? 'Agent' : 'Owner'} · ${isAdmin() ? 'all businesses' : state.auth.businessName}` : (isAdmin() ? 'All businesses' : 'Business account');
+    $('#me-avatar').outerHTML = avatar(who, 'me').replace('class="avatar ', 'id="me-avatar" class="avatar ');
     log(`Signed in as ${isAdmin() ? 'admin' : state.auth.businessName}.`, 'success');
     await loadTenants();
+    // Opened from a notification for another business (admins): switch to it.
+    const wanted = new URLSearchParams(location.search).get('t');
+    if (wanted) {
+      history.replaceState(null, '', location.pathname + location.hash);
+      if (isAdmin() && wanted !== state.tenantId && state.tenants.some((t) => t._id === wanted)) await selectTenant(wanted, { silent: true });
+    }
     renderNav();
     route();
+    hideSplash();
+    initPush();
   }
 
   async function loadTenants() {
@@ -318,13 +783,38 @@
     } catch (err) { toast('Could not change the AI', err.message, { kind: 'error' }); }
   });
 
+  let switchSeq = 0;
+  /** Everything kept in memory for one business: cleared on every switch so another account's data never shows. */
+  function resetTenantMemory() {
+    state.inbox = null; state.builder = null; state.profileDraft = null; state.aiDraft = null; state.catalogAll = [];
+    clearInterval(bcTimer); bcTimer = null;
+    Object.assign(bcData, { limit: null, reasons: {}, campaigns: [], templates: null, tplError: '', msg: null });
+    bc = null;
+  }
   async function selectTenant(id, { silent } = {}) {
+    const seq = ++switchSeq;
+    const changed = id !== state.tenantId;
     state.tenantId = id;
     if (isAdmin()) store.set('tenantId', id);
-    const [res, cat] = await Promise.all([api('GET', `/tenants/${id}`), api('GET', `/catalog/${id}`).catch(() => ({ data: [] }))]);
+    if (changed) {
+      resetTenantMemory();
+      disconnectLive();
+      if (!silent && state.tenant) $('#page').innerHTML = '<div class="page-inner"><div class="card card-pad"><div class="skeleton" style="height:160px"></div></div></div>';
+    }
+    let res, cat;
+    try {
+      [res, cat] = await Promise.all([api('GET', `/tenants/${id}`), api('GET', `/catalog/${id}`).catch(() => ({ data: [] }))]);
+    } catch (err) {
+      if (seq !== switchSeq) return;
+      $('#page').innerHTML = `<div class="page-inner"><div class="card"><div class="empty"><span class="section-icon red">${icon('alert', 'lg')}</span><h3>Could not open this business</h3><p>${esc(err.message)}</p><button class="btn primary" id="switch-retry">${icon('refresh')}Try again</button></div></div></div>`;
+      hydrateIcons($('#page'));
+      $('#switch-retry')?.addEventListener('click', () => selectTenant(id));
+      return;
+    }
+    if (seq !== switchSeq) return; // another business was picked meanwhile: this answer is out of date
     applyTenantPayload(res);
     state.catalogAll = cat.data || []; useLayout(savedLayout());
-    state.inbox = null; state.builder = null; state.profileDraft = null; state.aiDraft = null;
+    if (!changed) { state.inbox = null; state.builder = null; state.profileDraft = null; state.aiDraft = null; }
     connectLive();
     refreshUnread();
     if (!silent) route();
@@ -339,9 +829,10 @@
     try {
       const { unreadChats } = await api('GET', `/chats/${state.tenantId}?limit=1`);
       state.unreadChats = unreadChats;
-      const b = $('#nav-unread');
-      if (b) { b.textContent = unreadChats; b.hidden = !unreadChats; }
-      document.title = `${unreadChats ? `(${unreadChats}) ` : ''}Agent Desk · WhatsApp for every business`;
+      for (const b of [$('#nav-unread'), ...$$('#tabbar .nav-unread')]) if (b) { b.textContent = unreadChats; b.hidden = !unreadChats; }
+      document.title = `${unreadChats ? `(${unreadChats}) ` : ''}Bluxury WhatsApp AI`;
+      // Installed app: number on the home-screen icon.
+      if (navigator.setAppBadge) (unreadChats ? navigator.setAppBadge(unreadChats) : navigator.clearAppBadge()).catch(() => {});
     } catch { /* ignore */ }
   }, 300);
 
@@ -357,30 +848,35 @@
   function disconnectLive() {
     const l = state.live;
     state.live = null;
-    if (l) { clearInterval(l.ping); clearTimeout(l.retry); l.ws.onclose = null; try { l.ws.close(); } catch { /* */ } }
+    if (l) { clearInterval(l.ping); clearTimeout(l.retry); if (l.ws) { l.ws.onclose = null; try { l.ws.close(); } catch { /* */ } } }
   }
-  function connectLive() {
+  async function connectLive() {
     disconnectLive();
     if (!state.tenantId || !getKey()) return;
-    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?tenant=${encodeURIComponent(state.tenantId)}&token=${encodeURIComponent(getKey())}`;
-    const ws = new WebSocket(url);
-    const live = { ws, ping: null, retry: null, tenantId: state.tenantId };
+    const live = { ws: null, ping: null, retry: null, tenantId: state.tenantId };
     state.live = live;
     setLive('connecting');
+    const retryLater = () => {
+      if (state.live !== live) return;
+      setLive('off');
+      const delay = Math.min(30000, 1000 * 2 ** liveRetry++);
+      live.retry = setTimeout(() => { if (state.live === live) connectLive(); }, delay);
+    };
+    // A one-minute signed pass: the API key never goes into the connection address (which can end up in logs).
+    let ticket;
+    try { ({ ticket } = await api('POST', `/ws-ticket/${live.tenantId}`)); } catch { retryLater(); return; }
+    if (state.live !== live) return;
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?tenant=${encodeURIComponent(live.tenantId)}&ticket=${encodeURIComponent(ticket)}`);
+    live.ws = ws;
     ws.onopen = () => { liveRetry = 0; setLive('on'); live.ping = setInterval(() => { try { ws.send('ping'); } catch { /* */ } }, 25000); };
     ws.onmessage = (e) => {
       let msg; try { msg = JSON.parse(e.data); } catch { return; } // "pong"
       if (msg.event === 'message:new') onLiveMessage(msg.data);
       else if (msg.event === 'message:status') onLiveStatus(msg.data);
       else if (msg.event === 'lead:update') onLeadUpdate(msg.data.lead);
+      else if (msg.event === 'alert') onLiveAlert(msg.data);
     };
-    ws.onclose = () => {
-      clearInterval(live.ping);
-      if (state.live !== live) return;
-      setLive('off');
-      const delay = Math.min(30000, 1000 * 2 ** liveRetry++);
-      live.retry = setTimeout(() => { if (state.live === live) connectLive(); }, delay);
-    };
+    ws.onclose = () => { clearInterval(live.ping); retryLater(); };
   }
 
   function onLiveMessage({ message, lead }) {
@@ -394,8 +890,8 @@
     if (message.direction === 'in') {
       refreshUnread();
       const viewing = state.route.page === 'inbox' && ib?.active === message.phone && document.visibilityState === 'visible';
-      if (!viewing) toast(displayName(lead || { phone: message.phone }), message.text || 'New message', { kind: 'chat', onClick: () => { location.hash = `#/inbox/${message.phone}`; } });
-      notifyDesktop(displayName(lead || { phone: message.phone }), message.text || message.meta?.label || 'New message', message.phone);
+      if (!viewing && !state.push?.on) toast(displayName(lead || { phone: message.phone }), message.text || 'New message', { kind: 'chat', onClick: () => { location.hash = `#/inbox/${message.phone}`; } });
+      if (!state.push?.on) notifyDesktop(displayName(lead || { phone: message.phone }), message.text || message.meta?.label || 'New message', message.phone);
     }
     if (state.route.page === 'overview') refreshOverview();
   }
@@ -412,12 +908,20 @@
   }
   function notifyDesktop(title, body, phone) {
     chime();
-    if (document.visibilityState === 'visible' || !('Notification' in window) || Notification.permission !== 'granted') return;
+    if (state.push?.on || document.visibilityState === 'visible' || !('Notification' in window) || Notification.permission !== 'granted') return;
     const n = new Notification(title, { body: String(body).slice(0, 140), tag: `chat-${phone}` });
     n.onclick = () => { window.focus(); location.hash = `#/inbox/${phone}`; n.close(); };
   }
-  // Browsers only allow asking for notification permission after a click.
-  document.addEventListener('click', () => { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); }, { once: true });
+  function onLiveAlert(a) {
+    if (!a?.phone || state.push?.on) return; // phone notifications on: the system notification is the alert
+    const who = a.name || fmtPhone(a.phone);
+    const booking = a.kind === 'booking';
+    chime();
+    toast(booking ? `New booking · ${who}` : `${who} needs a person`, a.details || '', {
+      kind: booking ? 'ok' : 'warn', timeout: 9000,
+      onClick: () => { location.hash = booking ? '#/confirmed' : `#/inbox/${a.phone}`; },
+    });
+  }
   function onLiveStatus({ id, status, error, phone }) {
     const ib = state.inbox;
     if (!ib || ib.active !== phone) return;
@@ -462,18 +966,52 @@
     settings: { title: 'Settings', icon: 'sliders', render: renderSettings },
     clients: { title: 'Businesses', icon: 'key', render: renderClients, admin: true },
     activity: { title: 'Activity log', icon: 'activity', render: renderActivity },
+    team: { title: 'Team & security', icon: 'shield', render: renderTeam },
   };
   function renderNav() {
-    const link = (p, extra = '') => `<a href="#/${p}" data-page="${p}">${icon(PAGES[p].icon)}<span>${PAGES[p].title}</span>${extra}</a>`;
+    const link = (p, extra = '') => `<a href="#/${p}" data-page="${p}" title="${esc(PAGES[p].title)}">${icon(PAGES[p].icon)}<span>${PAGES[p].title}</span>${extra}</a>`;
     $('#nav').innerHTML = `
       <div class="nav-label">Workspace</div>
       ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('broadcast')}
       <div class="nav-label">Configure</div>
-      ${link('flow')}${link('catalog')}${link('ai')}${link('profile')}${link('settings')}
+      ${link('flow')}${link('catalog')}${link('ai')}${link('profile')}${link('settings')}${link('team')}
       ${isAdmin() ? `<div class="nav-label">Admin</div>${link('clients')}` : ''}
       ${link('activity')}`;
     $$('#nav a').forEach((a) => a.addEventListener('click', () => $('#shell').classList.remove('nav-open')));
+    // Phone: app-style tab bar. "More" opens the full menu as a drawer.
+    const tab = (p, label, extra = '') => `<a href="#/${p}" data-page="${p}">${icon(PAGES[p].icon)}<span>${label}</span>${extra}</a>`;
+    $('#tabbar').innerHTML = `${tab('overview', 'Home')}${tab('inbox', 'Inbox', `<span class="badge nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${tab('leads', 'Leads')}${tab('broadcast', 'Broadcast')}
+      <button type="button" id="tab-more">${icon('menu')}<span>More</span></button>`;
+    $('#tab-more').addEventListener('click', () => $('#shell').classList.add('nav-open'));
+    markActiveTab();
   }
+  const TAB_PAGES = ['overview', 'inbox', 'leads', 'broadcast'];
+  function markActiveTab() {
+    const p = state.route?.page;
+    $$('#tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.page === p));
+    $('#tab-more')?.classList.toggle('active', !!p && !TAB_PAGES.includes(p));
+  }
+
+  // Phones show table rows as cards; CSS prints each cell's column name from data-label.
+  function labelTables(root) {
+    for (const table of root.querySelectorAll('table.table:not([data-labelled])')) {
+      const heads = [...table.querySelectorAll('thead th')].map((th) => th.textContent.trim());
+      if (!heads.length) continue;
+      for (const tr of table.querySelectorAll('tbody tr')) [...tr.children].forEach((td, i) => {
+        if (heads[i] && !td.hasAttribute('data-label')) td.setAttribute('data-label', heads[i]);
+        if (i > 0 && /^[—-]?$/.test(td.textContent.trim()) && !td.querySelector('input, button, a, img')) td.classList.add('cell-empty');
+      });
+      table.setAttribute('data-labelled', '');
+    }
+  }
+  new MutationObserver(() => labelTables(document.body)).observe(document.body, { childList: true, subtree: true });
+  // Swipe the menu drawer left to close it; Escape closes it too.
+  (() => {
+    let x0 = null;
+    document.addEventListener('touchstart', (e) => { x0 = $('#shell')?.classList.contains('nav-open') ? e.touches[0].clientX : null; }, { passive: true });
+    document.addEventListener('touchend', (e) => { if (x0 !== null && x0 - e.changedTouches[0].clientX > 60) $('#shell').classList.remove('nav-open'); x0 = null; }, { passive: true });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#shell')?.classList.remove('nav-open'); });
+  })();
 
   let skipNextRoute = false;
   let lastHash = location.hash;
@@ -495,9 +1033,13 @@
     const prev = state.route.page;
     state.route = { page: p, arg: arg ? decodeURIComponent(arg) : null };
     $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === p));
+    markActiveTab();
+    document.body.classList.toggle('in-chat', p === 'inbox' && !!state.route.arg);
+    $('#shell').classList.remove('nav-open');
     $('#page-title').textContent = PAGES[p].title;
     const pageEl = $('#page');
     pageEl.className = `page ${PAGES[p].flush ? 'flush' : ''}`;
+    if (p !== prev) pageEl.scrollTop = 0;
     if (p === 'inbox' && prev === 'inbox' && state.inbox && $('#inbox')) { openChat(state.route.arg); return; }
     if (!state.tenant && !['clients', 'activity'].includes(p)) { pageEl.innerHTML = noTenantHtml(); hydrateIcons(pageEl); return; }
     PAGES[p].render();
@@ -633,7 +1175,7 @@
         <div class="grow">
           <div class="top"><span class="name">${esc(displayName(l))}</span><span class="time">${shortWhen(l.lastMessageAt)}</span></div>
           <div class="bottom"><span class="preview">${by ? `<span style="opacity:.7">${by}: </span>` : ''}${esc(plain)}</span>${l.unreadCount ? `<span class="badge">${l.unreadCount}</span>` : ''}</div>
-          <div class="tags">${statusPill(l.status)}${l.botPaused ? `<span class="pill plain" title="Bot paused — your team is handling this chat">${icon('pause', 'sm')}Team</span>` : ''}</div>
+          <div class="tags">${statusPill(l.status)}${l.language === 'te' ? '<span class="pill plain" title="Talks in Telugu">తె</span>' : ''}${l.botPaused ? `<span class="pill plain" title="Bot paused — your team is handling this chat">${icon('pause', 'sm')}Team</span>` : ''}</div>
         </div></div>`;
     }).join('') + (ib.hasMore ? '<div style="padding:12px;text-align:center" class="muted small">Scroll for more…</div>' : '');
     $$('.chat-item', el).forEach((item) => {
@@ -680,11 +1222,21 @@
       <button class="btn icon ghost back" aria-label="Back to chats" id="conv-back">${icon('back')}</button>
       ${avatar(l.name, l.phone)}
       <div class="grow"><div class="name">${esc(displayName(l))}</div><div class="sub"><span>${esc(fmtPhone(l.phone))}</span>${statusPill(l.status)}</div></div>
+      <select id="lang-pick" class="lang-pick" title="Language the bot uses with this customer (set automatically from what they write)">
+        <option value="" ${!l.language ? 'selected' : ''}>🌐 Auto</option><option value="en" ${l.language === 'en' ? 'selected' : ''}>English</option><option value="te" ${l.language === 'te' ? 'selected' : ''}>తెలుగు</option></select>
       <label class="switch bot-toggle" title="When the bot is off, only your team replies in this chat">
         <input type="checkbox" id="bot-toggle" ${l.botPaused ? '' : 'checked'} /><span class="track"></span><span class="lbl">${l.botPaused ? 'Bot paused' : 'Bot on'}</span></label>
       <button class="btn icon ghost" id="details-toggle" title="Customer details" aria-label="Customer details">${icon('panel')}</button>`;
     $('#conv-back').addEventListener('click', () => { location.hash = '#/inbox'; });
     $('#details-toggle').addEventListener('click', () => { ib.detailsOpen = !ib.detailsOpen; $('#inbox').classList.toggle('no-details', !ib.detailsOpen); });
+    $('#details').addEventListener('click', (e) => { if (e.target.closest('#details-close')) { ib.detailsOpen = false; $('#inbox').classList.add('no-details'); } });
+    $('#lang-pick').addEventListener('change', async (e) => {
+      try {
+        const { lead } = await api('PATCH', `/chats/${state.tenantId}/${l.phone}`, { language: e.target.value || null });
+        onLeadUpdate(lead);
+        toast('Language updated', e.target.value === 'te' ? 'The bot will reply to this customer in Telugu.' : e.target.value === 'en' ? 'The bot will reply to this customer in English.' : 'The bot will pick the language from what the customer writes.');
+      } catch (err) { toast('Could not change the language', err.message, { kind: 'error' }); }
+    });
     $('#bot-toggle').addEventListener('change', async (e) => {
       const botPaused = !e.target.checked;
       try {
@@ -855,9 +1407,10 @@
     if (!l || !el) return;
     const answers = state.fields.filter((f) => l.data?.[f.field]);
     el.innerHTML = `
+      <div class="details-bar"><button type="button" class="btn icon ghost" id="details-close" aria-label="Close customer details">${icon('x')}</button><strong>Customer details</strong></div>
       <div class="details-head">${avatar(l.name, l.phone)}<div class="name">${esc(displayName(l))}</div>
         <a href="tel:+${esc(l.phone)}" class="small">${icon('phone', 'sm')} ${esc(fmtPhone(l.phone))}</a>${statusPill(l.status)}</div>
-      <div class="details-section"><h4>Answers</h4>${answers.length ? `<dl class="kv">${answers.map((f) => `<dt>${esc(f.label)}</dt><dd>${esc(l.data[f.field])}</dd>`).join('')}</dl>` : '<p class="muted small">No answers yet.</p>'}</div>
+      <div class="details-section"><h4>Answers</h4>${answers.length ? `<dl class="kv">${answers.map((f) => `<dt>${esc(f.label)}</dt><dd>${l.data[`${f.field}_file`] ? `<a class="attach media-slot" data-media="${esc(l.data[`${f.field}_file`])}" data-kind="file" download="${esc(l.data[f.field])}" target="_blank" rel="noopener">${icon('file', 'sm')} ${esc(l.data[f.field])}</a>` : esc(l.data[f.field])}</dd>`).join('')}</dl>` : '<p class="muted small">No answers yet.</p>'}</div>
       ${l.bookedAt && new Date(l.bookedAt) > new Date() ? `<div class="details-section"><div class="banner green">${icon('calendar')}<div><strong>Booked</strong><br>${esc(bookedLabel(l))}</div></div></div>` : ''}
       <div class="details-section"><h4>Broadcast</h4><dl class="kv">
         <dt>Delivery</dt><dd>${deliveryPill(l)}</dd><dt>Last sent</dt><dd>${l.lastBroadcastAt ? esc(new Date(l.lastBroadcastAt).toLocaleString()) : '—'}</dd>
@@ -865,7 +1418,20 @@
       <div class="details-section"><h4>Team alert</h4><dl class="kv">
         <dt>Alert</dt><dd>${l.adminAlertStatus ? `<span class="pill ${l.adminAlertStatus === 'FAILED' ? 'd-FAILED' : 'd-READ'}">${esc(l.adminAlertStatus.toLowerCase())}</span>` : '<span class="muted">None yet</span>'}</dd>
         ${l.adminAlertError ? `<dt>Why</dt><dd style="color:var(--danger)">${esc(l.adminAlertError)}</dd>` : ''}</dl></div>
-      <div class="details-section"><h4>Timeline</h4><dl class="kv"><dt>First seen</dt><dd>${esc(new Date(l.createdAt).toLocaleString())}</dd><dt>Last message</dt><dd>${relTime(l.lastMessageAt)}</dd></dl></div>`;
+      <div class="details-section"><h4>Timeline</h4><dl class="kv"><dt>First seen</dt><dd>${esc(new Date(l.createdAt).toLocaleString())}</dd><dt>Last message</dt><dd>${relTime(l.lastMessageAt)}</dd></dl></div>
+      <div class="details-section"><h4>Privacy</h4><p class="muted small" style="margin:0 0 8px">Chats and customer files are kept for 1 year. If this customer asks to be forgotten:</p>
+        <button type="button" class="btn sm danger" id="forget-customer">${icon('trash', 'sm')}Delete this customer's data</button></div>`;
+    hydrateIcons(el);
+    $('#forget-customer')?.addEventListener('click', async (e) => {
+      if (!confirm(`Delete everything about ${displayName(l)} (+${l.phone})?\n\nThis removes their messages, photos, voice notes, answers and booking. It cannot be undone.`)) return;
+      const b = e.currentTarget; b.disabled = true;
+      try {
+        const { removed } = await api('DELETE', `/chats/${state.tenantId}/${l.phone}`);
+        toast('Customer data deleted', `${removed.messages} messages and ${removed.files} files removed.`);
+        state.inbox?.chats?.delete(l.phone);
+        location.hash = '#/inbox';
+      } catch (x) { toast('Could not delete', x.message, { kind: 'error' }); b.disabled = false; }
+    });
   }
 
   // ============================================================
@@ -977,7 +1543,7 @@
     $('#conf-table').innerHTML = `<table class="table"><thead><tr><th>Customer</th><th>Booked for</th><th>Details</th><th>Team alert</th><th>Confirmed</th><th></th></tr></thead><tbody>
       ${rows.map((l) => `<tr>
         <td><div class="person">${avatar(l.name, l.phone)}<div><strong>${esc(displayName(l))}</strong><small>${esc(fmtPhone(l.phone))}</small></div></div></td>
-        <td>${l.bookedAt ? `<strong>${esc(bookedLabel(l))}</strong>` : '<span class="muted">—</span>'}</td>
+        <td>${l.bookedAt ? `<strong>${esc(bookedLabel(l))}</strong>` : '<span class="muted">—</span>'}${l.data?.booking_note ? ` <span class="pill ${l.data.booking_note === 'Cancelled' ? 'd-FAILED' : 'plain'}">${esc(l.data.booking_note)}</span>` : ''}</td>
         <td><div class="conf-details">${leadDetails(l).map(([k, v]) => `<span class="pill plain" title="${esc(k)}"><span class="muted">${esc(k)}:</span>&nbsp;${esc(v)}</span>`).join('') || '<span class="muted">—</span>'}</div></td>
         <td>${l.adminAlertStatus === 'SENT' ? '<span class="pill d-READ">sent</span>' : l.adminAlertStatus === 'FAILED' ? `<span class="pill d-FAILED" title="${esc(l.adminAlertError || '')}">failed</span>` : '<span class="muted">—</span>'}</td>
         <td class="muted">${relTime(l.adminAlertAt || l.updatedAt)}</td>
@@ -1003,43 +1569,312 @@
   // ============================================================
   // Broadcast
   // ============================================================
+  // ---------- Broadcast: daily limit, message (template + blanks + project), campaigns ----------
+  const inr = (n) => `₹${(Math.round((n || 0) * 100) / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  const atLabel = (d) => (d ? new Date(d).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '');
+  const hourLabel = (h) => (h === 0 || h === 24 ? '12 AM' : h === 12 ? '12 PM' : h < 12 ? `${h} AM` : `${h - 12} PM`);
+  const bcData = { limit: null, reasons: {}, campaigns: [], templates: null, tplError: '', msg: null };
+  let bcTimer = null;
+
+  function drawLimit() {
+    const el = $('#bc-limit'); const L = bcData.limit; if (!el || !L) return;
+    const cap = L.unlimited ? 'Unlimited' : L.limit.toLocaleString('en-IN');
+    const pct = L.unlimited ? 0 : Math.min(100, Math.round((L.used / Math.max(L.limit, 1)) * 100));
+    const meta = L.metaLimit == null ? 'not checked yet' : L.metaLimit === 'unlimited' ? 'Unlimited' : `${Number(L.metaLimit).toLocaleString('en-IN')} a day`;
+    const q = String(L.quality || '').toUpperCase();
+    el.innerHTML = `
+      <div class="stat-chips"><div class="stat-chip"><b>${cap}</b><span>Daily limit${L.mode === 'manual' ? ' (yours)' : ' (Meta)'}</span></div>
+        <div class="stat-chip"><b>${L.used.toLocaleString('en-IN')}</b><span>Used, last 24 h</span></div>
+        <div class="stat-chip"><b>${L.unlimited ? '∞' : L.room.toLocaleString('en-IN')}</b><span>Left right now</span></div></div>
+      ${L.unlimited ? '' : `<div class="bar" title="${pct}% used"><i style="width:${pct}%"></i></div>`}
+      ${!L.unlimited && L.room === 0 && L.freesAt ? `<p class="hint">More room from about <strong>${esc(atLabel(L.freesAt))}</strong> (Meta counts the last 24 hours).</p>` : ''}
+      <p class="hint">Meta's limit for your number: <strong>${esc(meta)}</strong>${q ? ` · quality <span class="pill ${q === 'GREEN' ? 'd-READ' : q === 'YELLOW' ? 'd-QUEUED' : 'd-FAILED'}">${q === 'GREEN' ? 'High' : q === 'YELLOW' ? 'Medium' : q === 'RED' ? 'Low' : esc(q)}</span>` : ''}${L.metaCheckedAt ? ` · checked ${esc(relTime(L.metaCheckedAt))}` : ''}
+        <button type="button" class="btn sm ghost" id="bc-limit-check">${icon('refresh', 'sm')}Check now</button></p>
+      ${L.aboveMeta ? `<div class="banner red">${icon('alert')}<div>Your number (${L.limit.toLocaleString('en-IN')}) is higher than Meta's limit (${esc(meta)}). WhatsApp will refuse the extra messages — use Auto, or a number up to Meta's limit.</div></div>` : ''}
+      ${['YELLOW', 'RED'].includes(q) ? `<div class="banner amber">${icon('alert')}<div>Your number's quality is ${q === 'RED' ? 'low' : 'medium'}. Send only to people who know you, and fewer per day, until it is back to High.</div></div>` : ''}
+      <form class="stack" id="bc-limit-form" style="gap:10px">
+        <div class="row wrap" style="gap:14px">
+          <label class="row" style="gap:6px"><input type="radio" name="mode" value="auto" ${L.mode !== 'manual' ? 'checked' : ''} />Auto — follow Meta (250 → 2,000 → 10,000 … by itself)</label>
+          <label class="row" style="gap:6px"><input type="radio" name="mode" value="manual" ${L.mode === 'manual' ? 'checked' : ''} />My own number</label>
+          <input class="input" type="number" name="manual" min="1" max="1000000" placeholder="e.g. 2000" value="${esc(L.manualLimit ?? '')}" style="width:130px" ${L.mode === 'manual' ? '' : 'hidden'} /></div>
+        <div class="row wrap" style="gap:8px"><span class="muted small">Send only between</span>
+          <select class="input" name="start" style="width:auto">${Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${h === L.startHour ? 'selected' : ''}>${hourLabel(h)}</option>`).join('')}</select>
+          <span class="muted small">and</span>
+          <select class="input" name="end" style="width:auto">${Array.from({ length: 24 }, (_, i) => i + 1).map((h) => `<option value="${h}" ${h === L.endHour ? 'selected' : ''}>${hourLabel(h)}</option>`).join('')}</select>
+          <span class="muted small">(India time — never at night)</span></div>
+        <details><summary class="small">Price per message (for the cost shown before sending)</summary>
+          <div class="row wrap" style="gap:8px;margin-top:8px"><label class="field" style="margin:0"><span>Marketing ₹</span><input class="input" type="number" step="0.01" min="0" name="costM" value="${esc(L.costMarketing)}" style="width:110px" /></label>
+          <label class="field" style="margin:0"><span>Utility ₹</span><input class="input" type="number" step="0.01" min="0" name="costU" value="${esc(L.costUtility)}" style="width:110px" /></label></div>
+          <p class="hint">Your Meta bill: 10 marketing messages cost ₹8.63 (about ₹0.86 each). Check WhatsApp Manager → Insights → Message pricing.</p></details>
+        <div class="row" style="gap:8px"><button class="btn sm primary" type="submit">Save</button><span id="bc-limit-msg" class="small"></span></div>
+      </form>`;
+    hydrateIcons(el);
+    const f = $('#bc-limit-form');
+    f.addEventListener('change', (e) => { if (e.target.name === 'mode') f.manual.hidden = f.mode.value !== 'manual'; });
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const msg = $('#bc-limit-msg'); msg.textContent = 'Saving…'; msg.className = 'small muted';
+      try {
+        const res = await api('PUT', `/tenants/${state.tenantId}/sending`, { limitMode: f.mode.value, manualLimit: f.mode.value === 'manual' ? f.manual.value : null,
+          startHour: Number(f.start.value), endHour: Number(f.end.value), costMarketing: Number(f.costM.value), costUtility: Number(f.costU.value) });
+        bcData.limit = res.limit; drawLimit(); drawSendSummary(); toast('Saved', 'Daily limit and sending hours updated.');
+      } catch (err) { msg.textContent = err.message; msg.className = 'small'; msg.style.color = 'var(--danger)'; }
+    });
+    $('#bc-limit-check').addEventListener('click', async (e) => {
+      const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="spinner"></span>';
+      try { bcData.limit = (await api('POST', `/tenants/${state.tenantId}/sending/refresh`)).limit; drawLimit(); drawSendSummary(); }
+      catch (err) { toast('Could not check', err.message, { kind: 'error' }); b.disabled = false; b.innerHTML = `${icon('refresh', 'sm')}Check now`; hydrateIcons(b.parentElement); }
+    });
+  }
+
+  // The message: template, what fills each blank, the project, a photo, Telugu, when to start.
+  const SRC_LABELS = { name: 'Customer name', business: 'Business name', project: 'Project name', price: 'Project price', column: 'A CSV column…', text: 'Fixed text…' };
+  const tplKey = (t) => `${t.name}|${t.language}`;
+  function defaultParams(t) {
+    const out = {};
+    t.vars.forEach((k, i) => {
+      const n = k.toLowerCase();
+      out[k] = /name|customer/.test(n) && !/business|project/.test(n) ? { src: 'name' } : /business|company/.test(n) ? { src: 'business' } : /project|property/.test(n) ? { src: 'project' }
+        : /price|cost/.test(n) ? { src: 'price' } : t.vars.length <= 2 ? { src: i === 0 ? 'name' : 'business' } : { src: 'text', arg: '' };
+    });
+    return out;
+  }
+  async function loadTemplates() {
+    if (bcData.templates) return;
+    try {
+      const res = await api('GET', `/campaigns/${state.tenantId}/templates`);
+      bcData.templates = res.data; bcData.tplError = '';
+      const first = res.data.find((t) => t.name === res.defaultName && !t.unsupported) || res.data.find((t) => !t.unsupported);
+      if (!bcData.msg && first) bcData.msg = { key: tplKey(first), params: defaultParams(first), itemId: '', image: 'project', imageUrl: '', telugu: false, when: 'now', startAt: '', name: '' };
+    } catch (err) { bcData.templates = []; bcData.tplError = err.message; }
+  }
+  const currentTpl = () => (bcData.templates || []).find((t) => tplKey(t) === bcData.msg?.key) || null;
+  const projectOf = (id) => (state.catalogAll || []).find((x) => x._id === id) || null;
+  function previewValues(t, m, sample) {
+    const it = projectOf(m.itemId); const biz = state.tenant.profile?.displayName || state.tenant.businessName;
+    return t.vars.map((k) => {
+      const p = m.params[k] || {};
+      const v = p.src === 'name' ? (sample?.name || 'there') : p.src === 'business' ? biz : p.src === 'project' ? (it?.name || '[project]') : p.src === 'price' ? (it?.price || '[price]')
+        : p.src === 'column' ? `[${p.arg || 'column'}]` : p.src === 'text' ? (p.arg || '[text]') : '';
+      return { key: k, text: v };
+    });
+  }
+  function drawMsg() {
+    const el = $('#bc-msg'); if (!el) return;
+    if (bcData.templates === null) { el.innerHTML = '<div class="skeleton" style="height:120px"></div>'; return; }
+    if (bcData.tplError) { el.innerHTML = `<div class="banner red">${icon('alert')}<div>${esc(bcData.tplError)}</div></div>`; hydrateIcons(el); return; }
+    if (!bcData.templates.length) { el.innerHTML = `<div class="banner amber">${icon('info')}<div>No approved templates yet. Create one in WhatsApp Manager → Message templates; it shows here once Meta approves it.</div></div>`; hydrateIcons(el); return; }
+    const m = bcData.msg; const t = currentTpl();
+    const cols = bc?.summary?.columns || [];
+    const items = (state.catalogAll || []).filter((x) => x.active);
+    const hasTe = t && bcData.templates.some((x) => x.name === t.name && x.language === 'te' && t.language !== 'te');
+    const sample = [...(bc?.sel || [])].map((p) => bc.contacts?.find((x) => x.phone === p)).find(Boolean);
+    const preview = t ? t.body.replace(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g, (x, k) => previewValues(t, m, sample).find((v) => v.key === k)?.text ?? x) : '';
+    el.innerHTML = `
+      <label class="field" style="margin:0"><span>Template (approved by Meta)</span><select class="input" id="bc-tpl">${bcData.templates.map((x) => `<option value="${esc(tplKey(x))}" ${tplKey(x) === m.key ? 'selected' : ''} ${x.unsupported ? 'disabled' : ''}>${esc(x.name)} · ${esc(x.language)} · ${esc(String(x.category || '').toLowerCase())}${x.unsupported ? ` — has ${esc(x.unsupported)}` : ''}</option>`).join('')}</select></label>
+      <label class="field" style="margin:0"><span>Project / product this message is about</span><select class="input" id="bc-item"><option value="">None — replies start the normal flow</option>${items.map((x) => `<option value="${esc(x._id)}" ${x._id === m.itemId ? 'selected' : ''}>${esc(x.name)}${x.price ? ` · ${esc(x.price)}` : ''}</option>`).join('')}</select>
+        <span class="hint">With a project, a reply ("Hi", "Price?", a voice note) gets its photo and goes straight to booking the site visit.</span></label>
+      ${t?.header?.format === 'IMAGE' ? `<div class="stack" style="gap:6px"><strong class="small">Photo at the top</strong><div class="row wrap" style="gap:12px">
+        <label class="row" style="gap:6px"><input type="radio" name="bc-img" value="project" ${m.image === 'project' ? 'checked' : ''} />The project's photo</label>
+        <label class="row" style="gap:6px"><input type="radio" name="bc-img" value="url" ${m.image === 'url' ? 'checked' : ''} />A photo link</label>
+        ${m.image === 'url' ? `<input class="input grow" id="bc-img-url" placeholder="https://…jpg" value="${esc(m.imageUrl)}" />` : ''}</div></div>` : ''}
+      ${t?.vars.length ? `<div class="stack" style="gap:6px"><strong class="small">Fill the blanks</strong>${t.vars.map((k) => { const p = m.params[k] || {}; return `<div class="row wrap" style="gap:8px;align-items:center">
+        <code style="min-width:54px">{{${esc(k)}}}</code>
+        <select class="input" data-src="${esc(k)}" style="width:auto">${Object.entries(SRC_LABELS).map(([v, l]) => `<option value="${v}" ${p.src === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        ${p.src === 'column' ? (cols.length ? `<select class="input" data-arg="${esc(k)}" style="width:auto"><option value="">Choose a column</option>${cols.map((c2) => `<option ${c2 === p.arg ? 'selected' : ''}>${esc(c2)}</option>`).join('')}</select>` : '<span class="hint">Import a CSV first — its columns show here.</span>') : ''}
+        ${p.src === 'text' ? `<input class="input grow" data-arg="${esc(k)}" maxlength="200" placeholder="Text for everyone" value="${esc(p.arg || '')}" />` : ''}</div>`; }).join('')}</div>` : ''}
+      ${t ? `<div class="stack" style="gap:4px"><strong class="small">Preview${sample ? ` (for ${esc(sample.name || '+' + sample.phone)})` : ''}</strong><div class="wa-bubble" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:10px 12px;white-space:pre-wrap">${wa(preview)}</div>
+        ${t.buttons?.length ? `<div class="row wrap" style="gap:6px">${t.buttons.map((b) => `<span class="pill plain">${esc(b.text)}</span>`).join('')}</div>` : ''}</div>` : ''}
+      ${hasTe ? `<label class="row" style="gap:6px"><input type="checkbox" id="bc-te" ${m.telugu ? 'checked' : ''} />Telugu customers get the Telugu version of this template</label>` : ''}
+      <div class="row wrap" style="gap:12px;align-items:center"><strong class="small">Start</strong>
+        <label class="row" style="gap:6px"><input type="radio" name="bc-when" value="now" ${m.when !== 'later' ? 'checked' : ''} />Now</label>
+        <label class="row" style="gap:6px"><input type="radio" name="bc-when" value="later" ${m.when === 'later' ? 'checked' : ''} />Later</label>
+        ${m.when === 'later' ? `<input class="input" type="datetime-local" id="bc-start" value="${esc(m.startAt)}" style="width:auto" />` : ''}</div>
+      <label class="field" style="margin:0"><span>Campaign name <span class="muted">(optional)</span></span><input class="input" id="bc-name" maxlength="80" placeholder="e.g. Skyline weekend offer" value="${esc(m.name)}" /></label>`;
+    hydrateIcons(el);
+  }
+  function wireMsg() {
+    const el = $('#bc-msg'); if (!el || el.dataset.wired) return; el.dataset.wired = '1';
+    const redraw = () => { drawMsg(); drawSendSummary(); };
+    el.addEventListener('change', (e) => {
+      const m = bcData.msg; const x = e.target; if (!m) return;
+      if (x.id === 'bc-tpl') { m.key = x.value; const t = currentTpl(); if (t) m.params = defaultParams(t); m.telugu = false; return redraw(); }
+      if (x.id === 'bc-item') { m.itemId = x.value; return redraw(); }
+      if (x.name === 'bc-img') { m.image = x.value; return redraw(); }
+      if (x.name === 'bc-when') { m.when = x.value; return redraw(); }
+      if (x.id === 'bc-te') { m.telugu = x.checked; return; }
+      if (x.dataset.src) { m.params[x.dataset.src] = { src: x.value, arg: '' }; return redraw(); }
+      if (x.dataset.arg && x.tagName === 'SELECT') { m.params[x.dataset.arg].arg = x.value; return redraw(); }
+    });
+    el.addEventListener('input', (e) => {
+      const m = bcData.msg; const x = e.target; if (!m) return;
+      if (x.dataset.arg) m.params[x.dataset.arg].arg = x.value;
+      if (x.id === 'bc-img-url') m.imageUrl = x.value.trim();
+      if (x.id === 'bc-start') m.startAt = x.value;
+      if (x.id === 'bc-name') m.name = x.value;
+    });
+    el.addEventListener('focusout', (e) => { if (e.target.dataset?.arg && e.target.tagName === 'INPUT') { drawMsg(); } });
+  }
+  /** The campaign settings for the server, or { error } with what to fix. */
+  function campaignSpec() {
+    const m = bcData.msg; const t = currentTpl();
+    if (!m || !t) return { error: 'Choose a template.' };
+    for (const k of t.vars) {
+      const p = m.params[k];
+      if (!p?.src) return { error: `Choose what goes into {{${k}}}.` };
+      if ((p.src === 'column' || p.src === 'text') && !String(p.arg || '').trim()) return { error: `{{${k}}}: ${p.src === 'column' ? 'choose the CSV column' : 'type the text'}.` };
+      if (['project', 'price'].includes(p.src) && !m.itemId) return { error: `{{${k}}} uses the project: choose the project.` };
+    }
+    let headerImage;
+    if (t.header?.format === 'IMAGE') {
+      if (m.image === 'url') { if (!/^https:\/\/\S{8,}$/.test(m.imageUrl)) return { error: 'Paste a photo link starting with https://' }; headerImage = m.imageUrl; }
+      else { if (!projectOf(m.itemId)?.imageUrl) return { error: 'This template shows a photo: choose a project that has one (or paste a photo link).' }; headerImage = 'project'; }
+    }
+    let startAt;
+    if (m.when === 'later') { const d = new Date(m.startAt); if (!m.startAt || Number.isNaN(d.getTime())) return { error: 'Choose the start date and time.' }; startAt = d.toISOString(); }
+    return { templateName: t.name, templateLang: t.language, params: t.vars.map((k) => ({ key: k, src: m.params[k].src, arg: m.params[k].arg || '' })),
+      itemId: m.itemId || null, headerImage, telugu: !!m.telugu, startAt, name: m.name.trim() };
+  }
+  /** "1,000 people · about ₹860 · about 4 days at 250 a day" under the Send button. */
+  function drawSendSummary() {
+    const el = $('#bc-summary'); if (!el) return;
+    const n = bc?.sel?.size || 0; const L = bcData.limit; const t = currentTpl();
+    if (!n || !L) { el.innerHTML = ''; return; }
+    const each = String(t?.category || 'MARKETING').toUpperCase() === 'MARKETING' ? L.costMarketing : L.costUtility;
+    const days = L.unlimited ? 1 : (n <= L.room ? 1 : (L.room > 0 ? 1 : 0) + Math.ceil((n - L.room) / Math.max(L.limit, 1)));
+    el.innerHTML = `<div class="banner ${days > 1 ? 'amber' : 'green'}">${icon(days > 1 ? 'calendar' : 'check')}<div><strong>${n.toLocaleString('en-IN')} people · about ${inr(n * each)}</strong>${t ? ` (${inr(each)} each, ${esc(String(t.category || '').toLowerCase())})` : ''}<br>
+      ${days > 1 ? `Daily limit ${L.limit.toLocaleString('en-IN')}: <strong>${Math.min(n, L.room).toLocaleString('en-IN')} today</strong>, the rest continue by themselves — about <strong>${days} days</strong>. Keep enough money in Meta for about ${inr(Math.min(n, L.limit) * each)} a day.` : 'All of them today.'}
+      ${L.open ? '' : ` Sending starts at ${hourLabel(L.startHour)} (outside sending hours now).`}</div></div>`;
+    hydrateIcons(el);
+  }
+
+  // Campaign list: live counts, pause / resume / cancel, who got what.
+  const CAMP_STATUS = { sending: ['Sending', 'd-DELIVERED'], waiting_limit: ['Daily limit reached — continues by itself', 'd-QUEUED'], waiting_hours: ['Waiting for sending hours', 'd-QUEUED'],
+    scheduled: ['Scheduled', 'd-QUEUED'], paused: ['Paused', 'd-FAILED'], done: ['Finished', 'd-READ'], cancelled: ['Cancelled', 'plain'] };
+  function campaignHtml(c) {
+    const s = c.stats; const [label, cls] = CAMP_STATUS[c.status] || [c.status, 'plain'];
+    const fails = s.failed + s.invalid + s.capped;
+    const finished = s.accepted + fails + s.skipped + s.cancelled;
+    const pct = s.total ? Math.round((finished / s.total) * 100) : 0;
+    const L = bcData.limit;
+    const when = c.status === 'scheduled' ? ` · ${esc(atLabel(c.startAt))}` : c.status === 'waiting_limit' && L?.freesAt ? ` · next from ${esc(atLabel(L.freesAt))}` : c.status === 'waiting_hours' && L?.nextOpenAt ? ` · ${esc(atLabel(L.nextOpenAt))}` : '';
+    const live = ['sending', 'waiting_limit', 'waiting_hours', 'scheduled'].includes(c.status);
+    return `<div class="stack" style="gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px" data-camp="${esc(c._id)}">
+      <div class="row wrap" style="gap:8px"><strong class="grow">${esc(c.name)}</strong><span class="pill ${cls}">${esc(label)}${when}</span></div>
+      <div class="hint">${esc(c.templateName)} · ${esc(c.templateLang)}${c.itemId && projectOf(c.itemId) ? ` · ${esc(projectOf(c.itemId).name)}` : ''} · started ${esc(relTime(c.createdAt))}</div>
+      ${c.status === 'paused' && c.pausedReason ? `<div class="banner ${c.pausedReason === 'user' ? 'amber' : 'red'}">${icon('alert')}<div>${esc(bcData.reasons[c.pausedReason] || c.pausedReason)}</div></div>` : ''}
+      <div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="stat-chips">${[['Sent', s.accepted], ['Delivered', s.delivered + s.read], ['Read', s.read], ['Replied', s.replied], ['Visits booked', s.booked], ['Waiting', s.waiting], ['Failed', fails], ['Skipped', s.skipped]]
+        .filter(([k, v]) => v || ['Sent', 'Waiting'].includes(k)).map(([k, v]) => `<div class="stat-chip"><b>${(v || 0).toLocaleString('en-IN')}</b><span>${k}</span></div>`).join('')}</div>
+      <div class="row wrap" style="gap:8px"><span class="muted small">${s.total.toLocaleString('en-IN')} people · cost so far about ${inr(c.costSoFar)}</span><span class="spacer"></span>
+        <button class="btn sm" data-cpeople="${esc(c._id)}">${icon('users', 'sm')}People</button>
+        ${live ? `<button class="btn sm" data-cact="pause" data-cid="${esc(c._id)}">Pause</button>` : ''}
+        ${c.status === 'paused' ? `<button class="btn sm primary" data-cact="resume" data-cid="${esc(c._id)}">Resume</button>` : ''}
+        ${live || c.status === 'paused' ? `<button class="btn sm ghost" data-cact="cancel" data-cid="${esc(c._id)}">Cancel</button>` : ''}</div></div>`;
+  }
+  function drawCampaigns() {
+    const el = $('#bc-campaigns'); if (!el) return;
+    el.innerHTML = bcData.campaigns.length ? bcData.campaigns.map(campaignHtml).join('')
+      : `<div class="empty" style="padding:20px 8px"><span class="section-icon indigo">${icon('megaphone', 'lg')}</span><h3>No campaigns yet</h3><p>Your broadcasts show here with live delivered, read and replied counts.</p></div>`;
+    hydrateIcons(el);
+  }
+  async function loadCampaigns() {
+    if (!$('#bc-campaigns')) return;
+    try {
+      const res = await api('GET', `/campaigns/${state.tenantId}`);
+      bcData.campaigns = res.data; bcData.limit = res.limit; bcData.reasons = res.reasons || {};
+      drawCampaigns();
+      if (!$('#bc-limit-form') || !document.activeElement?.closest?.('#bc-limit')) drawLimit();
+      drawSendSummary();
+    } catch (err) { const el = $('#bc-campaigns'); if (el) el.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+  }
+  function wireCampaigns() {
+    const el = $('#bc-campaigns'); if (!el) return;
+    el.addEventListener('click', async (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      if (b.dataset.cpeople) return showCampaignPeople(bcData.campaigns.find((c) => c._id === b.dataset.cpeople));
+      if (!b.dataset.cact) return;
+      if (b.dataset.cact === 'cancel' && !confirm('Cancel this campaign? People who have not got it yet will not get it.')) return;
+      b.disabled = true;
+      try { await api('POST', `/campaigns/${state.tenantId}/${b.dataset.cid}/${b.dataset.cact}`); await loadCampaigns(); }
+      catch (err) { toast('Could not update', err.message, { kind: 'error' }); b.disabled = false; }
+    });
+    clearInterval(bcTimer);
+    bcTimer = setInterval(() => {
+      if (state.route.page !== 'broadcast' || !$('#bc-campaigns')) { clearInterval(bcTimer); return; }
+      if (document.visibilityState === 'visible') loadCampaigns();
+    }, 15000);
+  }
+  const RECIPIENT_STATUS = { waiting: ['Waiting', 'd-QUEUED'], sent: ['Sent', 'd-DELIVERED'], delivered: ['Delivered', 'd-DELIVERED'], read: ['Read', 'd-READ'], failed: ['Failed', 'd-FAILED'],
+    capped: ['Held by WhatsApp', 'd-FAILED'], invalid: ['Not on WhatsApp', 'd-FAILED'], skipped: ['Skipped', 'plain'], cancelled: ['Cancelled', 'plain'] };
+  function showCampaignPeople(c) {
+    if (!c) return;
+    let filter = '';
+    modal(`<div class="card-head"><span class="section-icon">${icon('users')}</span><div><h2>${esc(c.name)}</h2><p>${c.stats.total.toLocaleString('en-IN')} people</p></div></div>
+      <div class="card-body stack"><div class="filters" id="cp-f">${[['', 'All'], ['waiting', 'Waiting'], ['read', 'Read'], ['replied', 'Replied'], ['delivered', 'Delivered'], ['sent', 'Sent'], ['failed', 'Failed'], ['invalid', 'Not on WhatsApp'], ['capped', 'Held'], ['skipped', 'Skipped']]
+        .map(([k, l]) => `<button type="button" class="filter ${k === '' ? 'active' : ''}" data-f="${k}">${l}</button>`).join('')}</div>
+      <div id="cp-list" style="max-height:55vh;overflow:auto"><div class="skeleton" style="height:120px"></div></div></div>
+      <div class="modal-foot"><button class="btn" data-close>Close</button></div>`, { wide: true, onMount: (root) => {
+      const load = async () => {
+        const list = $('#cp-list', root);
+        try {
+          const { data } = await api('GET', `/campaigns/${state.tenantId}/${c._id}/recipients${filter ? `?status=${filter}` : ''}`);
+          list.innerHTML = data.length ? `<table class="table"><thead><tr><th>Contact</th><th>Status</th><th>When</th></tr></thead><tbody>${data.map((r) => {
+            const [l, k] = RECIPIENT_STATUS[r.status] || [r.status, 'plain'];
+            return `<tr><td><strong>${esc(r.name || '—')}</strong><div class="hint">+${esc(r.phone)}</div></td><td><span class="pill ${k}" ${r.error ? `title="${esc(r.error)}"` : ''}>${esc(l)}</span>${r.repliedAt ? ' <span class="pill d-READ">Replied</span>' : ''}${r.error && r.status !== 'read' ? `<div class="hint">${esc(r.error)}</div>` : ''}</td>
+              <td class="small">${r.sentAt ? esc(atLabel(r.sentAt)) : r.nextAt ? `after ${esc(atLabel(r.nextAt))}` : '—'}</td></tr>`;
+          }).join('')}</tbody></table>${data.length >= 100 ? '<p class="hint">Showing the first 100.</p>' : ''}` : '<p class="hint" style="padding:12px">Nobody here.</p>';
+        } catch (err) { list.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+      };
+      $('#cp-f', root).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-f]'); if (!b) return;
+        filter = b.dataset.f; $$('#cp-f .filter', root).forEach((x) => x.classList.toggle('active', x === b)); load();
+      });
+      load();
+    } });
+  }
+  let bc = null;
+
   function renderBroadcast() {
     const t = state.tenant; const tp = t.templates || {};
     $('#page').innerHTML = `<div class="page-inner">
       <div class="page-head"><div><h1>Broadcast</h1><p>Add numbers by hand or upload a contact list, then send your approved WhatsApp template. Replies flow straight into your flow, the AI and your inbox.</p></div></div>
-      <div class="overview-grid">
-        <div class="card"><div class="card-head"><span class="section-icon">${icon('upload')}</span><div><h2>Contacts</h2><p>Type numbers in directly, or import a CSV with a <code>phone</code> column (and optionally <code>name</code>)</p></div></div>
-          <div class="card-body stack">
-            <form class="stack" id="bc-manual-form" autocomplete="off" style="gap:8px"><strong>Add a number</strong>
-              <div class="row wrap" style="gap:8px;align-items:flex-end">
-                <label class="field grow" style="min-width:140px;margin:0"><span>Name</span><input class="input" id="bc-m-name" maxlength="80" placeholder="Ravi Kumar" /></label>
-                <label class="field grow" style="min-width:160px;margin:0"><span>WhatsApp number</span><textarea class="input" id="bc-m-phone" rows="1" inputmode="tel" placeholder="98765 43210" style="resize:vertical;min-height:42px;padding-top:10px"></textarea></label>
-                <button class="btn primary" type="submit" style="height:42px">${icon('plus')}Add</button></div>
-              <span class="hint">Press Enter to add. 10-digit numbers get +91. To add many at once, paste lines like <code>Ravi, 9876543210</code> into the number box.</span>
-              <div id="bc-m-error"></div>
-              <div id="bc-m-list" class="row wrap" style="gap:6px"></div></form>
-            <div class="row" style="gap:10px;color:var(--text-3)"><span style="flex:1;height:1px;background:var(--border)"></span><span class="small">or import a CSV</span><span style="flex:1;height:1px;background:var(--border)"></span></div>
-            <label class="dropzone" id="csv-drop"><input type="file" id="csv-file" accept=".csv,text/csv" />
-              <span class="section-icon">${icon('upload', 'lg')}</span><strong>Drop your CSV here or click to choose</strong><span class="hint">10-digit Indian numbers get +91 automatically · you choose who gets it before sending</span></label>
-            <div id="csv-picked"></div>
-            <div id="csv-contacts"></div>
-            <button class="btn primary" id="send-broadcast" disabled style="height:42px">${icon('send')}Send broadcast</button>
-            <div id="broadcast-result"></div></div></div>
+      <div class="overview-grid bc-grid">
         <div class="stack">
-          <div class="card card-pad stack"><div class="row"><span class="section-icon indigo">${icon('template')}</span><div><h2>Template</h2><p class="muted small">Change it in <a href="#/settings">Settings</a></p></div></div>
-            <dl class="kv"><dt>Name</dt><dd><code>${esc(tp.broadcastName || 'Server default')}</code></dd><dt>Language</dt><dd>${esc(tp.broadcastLanguage || 'Server default')}</dd>
-            <dt>Variables</dt><dd>${tp.broadcastName && tp.broadcastHasParams === false ? 'None' : '{{1}} customer name · {{2}} business name'}</dd></dl></div>
-          <div class="card"><div class="card-head"><span class="section-icon blue">${icon('activity')}</span><div><h2>Sending queue</h2><p>Paced to protect your WhatsApp quality rating</p></div><span class="spacer"></span><button class="btn sm" id="q-refresh">${icon('refresh', 'sm')}Refresh</button></div><div class="card-body" id="queue-stats"></div></div>
-          <div class="card card-pad stack"><div class="row"><span class="section-icon amber">${icon('info')}</span><h2>Good to know</h2></div>
-            <ul style="margin:0;padding-left:18px;color:var(--text-2);display:grid;gap:6px">
-              <li>Daily limit follows your WhatsApp tier (Tier ${t.tier ?? 0}).</li>
-              <li>Customers who opted out are never messaged again.</li>
-              <li>Numbers WhatsApp refuses (e.g. not on your test list) show as Failed with the reason.</li></ul></div>
+          <div class="card"><div class="card-head"><span class="section-icon">${icon('plus')}</span><div><h2>Add contacts</h2><p>Type numbers in directly, or import a CSV with a <code>phone</code> column (and optionally <code>name</code>)</p></div></div>
+            <div class="card-body stack">
+              <form class="stack" id="bc-manual-form" autocomplete="off" style="gap:8px"><strong>Add a number</strong>
+                <div class="row wrap" style="gap:8px;align-items:flex-end">
+                  <label class="field grow" style="min-width:140px;margin:0"><span>Name</span><input class="input" id="bc-m-name" maxlength="80" placeholder="Ravi Kumar" /></label>
+                  <label class="field grow" style="min-width:160px;margin:0"><span>WhatsApp number</span><textarea class="input" id="bc-m-phone" rows="1" inputmode="tel" placeholder="98765 43210" style="resize:vertical;min-height:42px;padding-top:10px"></textarea></label>
+                  <button class="btn primary" type="submit" style="height:42px">${icon('plus')}Add</button></div>
+                <span class="hint">Press Enter to add. 10-digit numbers get +91. To add many at once, paste lines like <code>Ravi, 9876543210</code> into the number box.</span>
+                <div id="bc-m-error"></div></form>
+              <div class="row" style="gap:10px;color:var(--text-3)"><span style="flex:1;height:1px;background:var(--border)"></span><span class="small">or import a CSV</span><span style="flex:1;height:1px;background:var(--border)"></span></div>
+              <label class="dropzone" id="csv-drop"><input type="file" id="csv-file" accept=".csv,text/csv" />
+                <span class="section-icon">${icon('upload', 'lg')}</span><strong>Drop your CSV here or click to choose</strong><span class="hint">10-digit Indian numbers get +91 automatically · you choose who gets it before sending</span></label>
+              <div id="csv-picked"></div></div></div>
+          <div class="card"><div class="card-head"><span class="section-icon indigo">${icon('template')}</span><div><h2>Message</h2><p>Your approved WhatsApp template, what fills its blanks, and the project it is about</p></div></div>
+            <div class="card-body stack" id="bc-msg"><div class="skeleton" style="height:120px"></div></div></div>
+          <div class="card"><div class="card-head"><span class="section-icon amber">${icon('activity')}</span><div><h2>Daily sending limit</h2><p>People you can message first in 24 hours. Big lists continue by themselves the next day.</p></div></div>
+            <div class="card-body stack" id="bc-limit"><div class="skeleton" style="height:90px"></div></div></div>
+        </div>
+        <div class="stack bc-side">
+          <div class="card"><div class="card-head"><span class="section-icon">${icon('users')}</span><div><h2>Send list</h2><p>Everyone you added. Untick anyone you don't want to send to.</p></div></div>
+            <div class="card-body stack">
+              <div id="bc-m-list" class="row wrap" style="gap:6px"></div>
+              <div id="bc-empty" class="empty" style="padding:20px 8px"><span class="section-icon indigo">${icon('users', 'lg')}</span><h3>No contacts yet</h3><p>Add a number or import a CSV on the left. They'll show up here.</p></div>
+              <div id="csv-contacts"></div>
+              <div id="bc-summary"></div>
+              <button class="btn primary" id="send-broadcast" disabled style="height:42px">${icon('send')}Send broadcast</button>
+              <div id="broadcast-result"></div></div></div>
+          <div class="card"><div class="card-head"><span class="section-icon blue">${icon('megaphone')}</span><div><h2>Campaigns</h2><p>Live: sent, delivered, read, replied and visits booked</p></div><span class="spacer"></span><button class="btn sm" id="q-refresh">${icon('refresh', 'sm')}Refresh</button></div><div class="card-body stack" id="bc-campaigns"><div class="skeleton" style="height:120px"></div></div></div>
         </div></div></div>`;
     let file = null;
+    const blocked = (x) => x.state === 'optedOut' || x.state === 'invalid';
     const manual = []; // [{ name, phone }] typed in by hand
     let previewSeq = 0;
-    const bc = { contacts: null, sel: new Set(), filter: 'all', search: '', summary: null };
+    bc = { contacts: null, sel: new Set(), filter: 'all', search: '', summary: null };
     const hasInput = () => !!file || manual.length > 0;
     const manualField = () => (manual.length ? { manual: JSON.stringify(manual) } : {});
     const toDigits = (p) => { let d = String(p).replace(/\D/g, ''); if (d.length === 10) d = '91' + d; else if (d.length === 11 && d[0] === '0') d = '91' + d.slice(1); return d.length >= 11 && d.length <= 15 ? d : null; };
@@ -1093,10 +1928,10 @@
       try {
         const res = await uploadFile(`/leads/${state.tenantId}/preview`, file, manualField());
         if (seq !== previewSeq) return; // a newer change is loading
-        bc.contacts = res.data; bc.summary = res.summary;
+        bc.contacts = res.data; bc.summary = res.summary; if (res.limit) bcData.limit = res.limit;
         // Keep earlier ticks; anyone new to the list is ticked only if they never got a broadcast.
-        bc.sel = new Set(res.data.filter((x) => x.state !== 'optedOut' && (prevKnown.has(x.phone) ? prevSel.has(x.phone) : x.state === 'new')).map((x) => x.phone));
-        drawContacts();
+        bc.sel = new Set(res.data.filter((x) => !blocked(x) && (prevKnown.has(x.phone) ? prevSel.has(x.phone) : x.state === 'new')).map((x) => x.phone));
+        drawMsg(); drawContacts();
       } catch (err) {
         if (seq !== previewSeq) return;
         bc.contacts = null; $('#csv-contacts').innerHTML = `<div class="banner red">${icon('alert')}<div>${esc(err.message)}</div></div>`; updateSendButton();
@@ -1114,8 +1949,10 @@
     const updateSendButton = () => {
       const btn = $('#send-broadcast'); if (!btn || btn.querySelector('.spinner')) return;
       const n = bc.sel.size;
+      const empty = $('#bc-empty'); if (empty) empty.hidden = hasInput();
       btn.disabled = !hasInput() || !bc.contacts || !n;
-      btn.innerHTML = `${icon('send')}${bc.contacts ? `Send to ${n.toLocaleString()} selected` : 'Send broadcast'}`;
+      btn.innerHTML = `${icon('send')}${bc.contacts ? `${bcData.msg?.when === 'later' ? 'Schedule for' : 'Send to'} ${n.toLocaleString()} selected` : 'Send broadcast'}`;
+      drawSendSummary();
     };
     const visibleContacts = () => {
       const q = bc.search.toLowerCase(); const qd = q.replace(/\D/g, '');
@@ -1131,19 +1968,18 @@
       const all = bc.contacts; const s = bc.summary || {};
       const count = (st) => all.filter((x) => x.state === st).length;
       const sentCount = count('sent'); const sentPicked = all.filter((x) => x.state === 'sent' && bc.sel.has(x.phone)).length;
-      const vis = visibleContacts(); const pickable = vis.filter((x) => x.state !== 'optedOut');
+      const vis = visibleContacts(); const pickable = vis.filter((x) => !blocked(x));
       const allOn = pickable.length > 0 && pickable.every((x) => bc.sel.has(x.phone));
       const shown = vis.slice(0, 300);
       el.innerHTML = `<div class="bc-picker stack">
         <div class="row wrap" style="gap:8px"><strong>${all.length.toLocaleString()} contacts</strong><span class="muted small">${[s.duplicates ? `${s.duplicates} duplicate rows merged` : '', s.invalid ? `${s.invalid} invalid numbers skipped` : ''].filter(Boolean).join(' · ')}</span></div>
         ${sentCount ? `<div class="banner amber">${icon('info')}<div><strong>${sentCount} already got a broadcast before.</strong> ${sentPicked ? `${sentPicked} of them are selected: they get it again and the bot starts over from the first question for them.` : 'They are not selected, so nobody gets it twice.'} Tick them if you want to send again — WhatsApp may block repeated marketing messages to the same person.</div></div>` : ''}
-        ${bc.sel.size > (s.quotaRemaining ?? Infinity) ? `<div class="banner red">${icon('alert')}<div>You selected ${bc.sel.size.toLocaleString()}, but only <strong>${(s.quotaRemaining || 0).toLocaleString()}</strong> more can be sent in the next 24 hours (Tier ${s.tier ?? 0}).</div></div>` : ''}
-        <div class="row wrap" style="gap:8px"><div class="filters">${[['all', 'All', all.length], ['new', 'New', count('new')], ['sent', 'Already sent', sentCount], ['optedOut', 'Opted out', count('optedOut')]].filter(([k, , n]) => k === 'all' || n).map(([k, l, n]) => `<button type="button" class="filter ${bc.filter === k ? 'active' : ''}" data-bcf="${k}">${l}<span class="n">${n}</span></button>`).join('')}</div>
+        <div class="row wrap" style="gap:8px"><div class="filters">${[['all', 'All', all.length], ['new', 'New', count('new')], ['sent', 'Already sent', sentCount], ['optedOut', 'Opted out', count('optedOut')], ['invalid', 'Not on WhatsApp', count('invalid')]].filter(([k, , n]) => k === 'all' || n).map(([k, l, n]) => `<button type="button" class="filter ${bc.filter === k ? 'active' : ''}" data-bcf="${k}">${l}<span class="n">${n}</span></button>`).join('')}</div>
           <span class="spacer"></span><div class="search" style="width:min(220px,100%)">${icon('search', 'sm')}<input class="input" id="bc-search" placeholder="Search" value="${esc(bc.search)}" /></div></div>
         <div class="bc-list"><table class="table"><thead><tr><th style="width:36px"><input type="checkbox" id="bc-all" ${allOn ? 'checked' : ''} ${pickable.length ? '' : 'disabled'} aria-label="Select all shown" /></th><th>Contact</th><th>Status</th></tr></thead><tbody>
-          ${shown.map((x) => `<tr class="${x.state === 'optedOut' ? 'muted-row' : ''}"><td><input type="checkbox" data-ph="${esc(x.phone)}" ${bc.sel.has(x.phone) ? 'checked' : ''} ${x.state === 'optedOut' ? 'disabled' : ''} aria-label="Select ${esc(x.name || x.phone)}" /></td>
+          ${shown.map((x) => `<tr class="${blocked(x) ? 'muted-row' : ''}"><td><input type="checkbox" data-ph="${esc(x.phone)}" ${bc.sel.has(x.phone) ? 'checked' : ''} ${blocked(x) ? 'disabled' : ''} aria-label="Select ${esc(x.name || x.phone)}" /></td>
             <td><strong>${esc(x.name || '—')}</strong><div class="hint">+${esc(x.phone)}</div></td>
-            <td>${x.state === 'new' ? '<span class="pill d-READ">New</span>' : x.state === 'optedOut' ? '<span class="pill d-FAILED">Opted out · never sent</span>' : sentLabel(x)}</td></tr>`).join('')}
+            <td>${x.state === 'new' ? '<span class="pill d-READ">New</span>' : x.state === 'invalid' ? '<span class="pill d-FAILED">Not on WhatsApp · skipped</span>' : blocked(x) ? '<span class="pill d-FAILED">Opted out · never sent</span>' : sentLabel(x)}</td></tr>`).join('')}
           </tbody></table>${vis.length > shown.length ? `<p class="hint" style="padding:8px 12px">Showing 300 of ${vis.length.toLocaleString()} — search to find others. The top checkbox covers all ${vis.length.toLocaleString()}.</p>` : ''}${vis.length ? '' : '<p class="hint" style="padding:12px">Nothing matches.</p>'}</div>
         <div class="row wrap" style="gap:8px"><span class="muted small"><strong>${bc.sel.size.toLocaleString()}</strong> selected</span><span class="spacer"></span>
           <button type="button" class="btn sm" data-bcq="new">Only new</button><button type="button" class="btn sm" data-bcq="all">Everyone</button><button type="button" class="btn sm" data-bcq="none">Clear</button></div>
@@ -1154,14 +1990,14 @@
     }
     $('#csv-contacts').addEventListener('change', (e) => {
       const t = e.target;
-      if (t.id === 'bc-all') { for (const x of visibleContacts()) if (x.state !== 'optedOut') { if (t.checked) bc.sel.add(x.phone); else bc.sel.delete(x.phone); } drawContacts(); }
+      if (t.id === 'bc-all') { for (const x of visibleContacts()) if (!blocked(x)) { if (t.checked) bc.sel.add(x.phone); else bc.sel.delete(x.phone); } drawContacts(); }
       else if (t.dataset.ph) { if (t.checked) bc.sel.add(t.dataset.ph); else bc.sel.delete(t.dataset.ph); drawContacts(); }
     });
     $('#csv-contacts').addEventListener('click', (e) => {
       const b = e.target.closest('button'); if (!b) return;
       if (b.dataset.bcf) { bc.filter = b.dataset.bcf; drawContacts(); }
       if (b.dataset.bcq) {
-        const ok = (bc.contacts || []).filter((x) => x.state !== 'optedOut');
+        const ok = (bc.contacts || []).filter((x) => !blocked(x));
         bc.sel = new Set(b.dataset.bcq === 'none' ? [] : ok.filter((x) => b.dataset.bcq === 'all' || x.state === 'new').map((x) => x.phone));
         drawContacts();
       }
@@ -1169,34 +2005,33 @@
     wireDropzone($('#csv-drop'), $('#csv-file'), pick);
     $('#send-broadcast').addEventListener('click', async () => {
       if (!hasInput() || !bc.sel.size) return;
+      const spec = campaignSpec();
+      if (spec.error) { $('#broadcast-result').innerHTML = `<div class="banner red">${icon('alert')}<div>${esc(spec.error)}</div></div>`; hydrateIcons($('#broadcast-result')); $('#bc-msg')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
       const btn = $('#send-broadcast');
-      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Sending…';
+      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Starting…';
       try {
-        const data = await uploadFile(`/leads/${state.tenantId}/upload`, file, { ...manualField(), phones: JSON.stringify([...bc.sel]) });
+        const data = await uploadFile(`/campaigns/${state.tenantId}`, file, { ...manualField(), phones: JSON.stringify([...bc.sel]), campaign: JSON.stringify(spec) });
         const s = data.summary || {};
-        $('#broadcast-result').innerHTML = `<div class="banner green">${icon('check')}<div><strong>${esc(data.message)}</strong></div></div>
+        $('#broadcast-result').innerHTML = `<div class="banner green">${icon('check')}<div><strong>${esc(data.message)}</strong> Follow it under Campaigns.</div></div>
           <div class="stat-chips" style="margin-top:12px">
-            ${[['Queued', s.enqueued], ['Contacts', s.total], ['Not selected', s.notSelected], ['Duplicates', s.duplicatesSkipped], ['Invalid numbers', s.invalidSkipped], ['Opted out', s.optedOutSkipped], ['Recently contacted', s.recentlyContactedSkipped], ['Quota left today', s.quotaRemaining]]
-              .filter(([, v]) => v !== undefined).map(([k, v]) => `<div class="stat-chip"><b>${(v ?? 0).toLocaleString()}</b><span>${k}</span></div>`).join('')}</div>
-          ${data.invalidSamples?.length ? `<p class="hint" style="margin-top:8px">Invalid examples: ${data.invalidSamples.map(esc).join(', ')}</p>` : ''}`;
-        toast('Broadcast queued', `${s.enqueued} messages are on their way.`);
-        log(`Broadcast queued: ${s.enqueued} messages.`, 'success');
-        $('#csv-file').value = ''; file = null; manual.length = 0; drawManual(); bc.contacts = null; bc.sel = new Set(); $('#csv-picked').innerHTML = ''; $('#csv-contacts').innerHTML = '';
-        setTimeout(loadQueueStats, 1500);
+            ${[['In the campaign', s.enqueued], ['Not selected', s.notSelected], ['Duplicates', s.duplicatesSkipped], ['Invalid numbers', s.invalidSkipped], ['Opted out', s.optedOutSkipped], ['Not on WhatsApp', s.notOnWhatsappSkipped]]
+              .filter(([, v]) => v).map(([k, v]) => `<div class="stat-chip"><b>${(v ?? 0).toLocaleString()}</b><span>${k}</span></div>`).join('')}</div>`;
+        hydrateIcons($('#broadcast-result'));
+        toast('Campaign started', data.message);
+        log(`Campaign started: ${s.enqueued} people.`, 'success');
+        $('#csv-file').value = ''; file = null; manual.length = 0; drawManual(); bc.contacts = null; bc.sel = new Set(); bc.summary = null; $('#csv-picked').innerHTML = ''; $('#csv-contacts').innerHTML = '';
+        if (bcData.msg) { bcData.msg.name = ''; bcData.msg.when = 'now'; bcData.msg.startAt = ''; }
+        drawMsg(); await loadCampaigns();
       } catch (err) {
         $('#broadcast-result').innerHTML = `<div class="banner red">${icon('alert')}<div>${esc(err.message)}</div></div>`;
+        hydrateIcons($('#broadcast-result'));
         log(`Broadcast failed: ${err.message}`, 'error');
       } finally { btn.innerHTML = `${icon('send')}Send broadcast`; updateSendButton(); }
     });
-    $('#q-refresh').addEventListener('click', loadQueueStats);
-    loadQueueStats();
-  }
-  async function loadQueueStats() {
-    const el = $('#queue-stats'); if (!el) return;
-    try {
-      const { stats } = await api('GET', `/leads/${state.tenantId}/queue`);
-      el.innerHTML = `<div class="stat-chips">${[['Waiting', stats.waiting], ['Sent', stats.sent], ['Failed', stats.failed], ['Skipped', stats.skipped]].map(([k, v]) => `<div class="stat-chip"><b>${(v || 0).toLocaleString()}</b><span>${k}</span></div>`).join('')}</div>`;
-    } catch (err) { el.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+    $('#q-refresh').addEventListener('click', loadCampaigns);
+    wireMsg(); wireCampaigns();
+    loadCampaigns();
+    loadTemplates().then(() => { drawMsg(); drawSendSummary(); });
   }
   function wireDropzone(zone, input, onFile) {
     input.addEventListener('change', () => onFile(input.files[0]));
@@ -1215,7 +2050,7 @@
     send: { label: 'Send', icon: 'send', hint: 'PDF, location or a message' },
     finish: { label: 'Finish', icon: 'flag', hint: 'Confirm & alert your team' },
   };
-  const INPUTS = [['text', 'Any text'], ['name', 'Name'], ['email', 'Email'], ['phone', 'Phone number'], ['number', 'Number'], ['date', 'Date'], ['location', 'Location — "Send location" button, area name or pincode']];
+  const INPUTS = [['text', 'Any text'], ['name', 'Name'], ['email', 'Email'], ['phone', 'Phone number'], ['number', 'Number'], ['date', 'Date'], ['location', 'Location — "Send location" button, area name or pincode'], ['file', 'File upload — resume / document (PDF, Word or photo)']];
   const DAYS = [['TOMORROW', 'Tomorrow'], ['MON', 'Monday'], ['TUE', 'Tuesday'], ['WED', 'Wednesday'], ['THU', 'Thursday'], ['FRI', 'Friday'], ['SAT', 'Saturday'], ['SUN', 'Sunday']];
   const MESSAGE_LABELS = {
     completed: ['After the flow is finished', 'Reply to later messages (when the AI is off or can’t answer).'],
@@ -1265,6 +2100,7 @@
           <div class="card"><div class="card-head"><span class="section-icon red">${icon('reply')}</span><div><h2>Other replies</h2><p>Edge cases the bot handles for you</p></div></div>
             <div class="card-body stack">${Object.entries(MESSAGE_LABELS).map(([k, [label, hint]]) => `
               <label class="field"><span>${label}</span><textarea rows="2" data-path="messages.${k}" maxlength="4096">${esc(d.messages[k] || '')}</textarea>${hint ? `<span class="hint">${hint}</span>` : ''}</label>`).join('')}</div></div>
+          <div class="card" id="te-card"></div>
           <div id="builder-errors"></div>
           <div class="save-bar" id="save-bar" ${b.dirty ? '' : 'hidden'}><span>${icon('info')}</span><strong>You have unsaved changes</strong><span class="spacer"></span>
             <button class="btn ghost" id="b-discard">Discard</button><button class="btn primary" id="b-save">${icon('check')}Save & publish</button></div>
@@ -1280,6 +2116,55 @@
     root.addEventListener('input', onBuilderInput);
     root.addEventListener('change', onBuilderChange);
     root.addEventListener('click', onBuilderClick);
+    renderTeluguCard();
+  }
+
+  // ---- Telugu wording: customers who write or speak Telugu get these texts (empty = the English is used) ----
+  /** The flow's customer-facing texts with their WhatsApp limits — same keys as the server (lang.flowStrings). */
+  function teluguKeys(d) {
+    const out = [];
+    (d.steps || []).forEach((s, i) => {
+      const where = `Step ${i + 1}`;
+      const textMax = s.type === 'finish' || s.type === 'send' ? 4096 : 1024;
+      if (s.text) out.push({ key: `s.${s.id}.text`, en: s.text, label: `${where} · message`, max: textMax, long: true });
+      if (s.type === 'choice') {
+        const asList = s.forceList || (s.options || []).length > 3;
+        (s.options || []).forEach((o, j) => {
+          if (o.title) out.push({ key: `o.${s.id}.${o.id}.title`, en: o.title, label: `${where} · option ${j + 1}`, max: asList ? 24 : 20 });
+          if (o.description) out.push({ key: `o.${s.id}.${o.id}.description`, en: o.description, label: `${where} · option ${j + 1} description`, max: 72 });
+        });
+        for (const [k, max, l] of [['listHeader', 60, 'list title'], ['listButton', 20, 'list button'], ['listSection', 24, 'list section']]) if (s[k]) out.push({ key: `s.${s.id}.${k}`, en: s[k], label: `${where} · ${l}`, max });
+      }
+    });
+    for (const [k, v] of Object.entries(d.messages || {})) if (v) out.push({ key: `m.${k}`, en: v, label: `Reply · ${(MESSAGE_LABELS[k] || [k])[0]}`, max: 4096, long: true });
+    return out;
+  }
+  function renderTeluguCard() {
+    const card = $('#te-card'); if (!card) return;
+    const d = state.builder.draft; const te = d.i18n?.te || {};
+    const keys = teluguKeys(d); const done = keys.filter((k) => te[k.key]).length;
+    card.innerHTML = `<div class="card-head"><span class="section-icon" style="background:#fef3c7;color:#b45309">${icon('chat')}</span><div><h2>తెలుగు · Telugu wording</h2>
+        <p>Customers who write or speak Telugu get these texts. An empty box uses the English. ${done}/${keys.length} translated.</p></div><span class="spacer"></span>
+        <button type="button" class="btn sm primary" id="te-auto">${icon('sparkle', 'sm')}${done ? 'Translate the empty ones' : 'Auto-translate to Telugu'}</button></div>
+      <details class="card-body" ${done ? '' : 'open'}><summary class="muted small" style="cursor:pointer">Show / edit the Telugu texts</summary>
+        <div class="stack" style="margin-top:12px">${keys.map((k) => `
+          <label class="field"><span>${esc(k.label)} <span class="muted small">— ${esc(k.en.replace(/\s+/g, ' ').slice(0, 70))}${k.en.length > 70 ? '…' : ''}</span></span>
+            ${k.long ? `<textarea rows="2" data-te="${esc(k.key)}" maxlength="${k.max}" placeholder="${esc(k.en)}">${esc(te[k.key] || '')}</textarea>`
+              : `<input class="input" data-te="${esc(k.key)}" maxlength="${k.max}" placeholder="${esc(k.en)}" value="${esc(te[k.key] || '')}" />`}</label>`).join('')}</div></details>`;
+    hydrateIcons(card);
+    card.querySelectorAll('[data-te]').forEach((el) => el.addEventListener('input', () => {
+      d.i18n = d.i18n || {}; d.i18n.te = d.i18n.te || {};
+      if (el.value.trim()) d.i18n.te[el.dataset.te] = el.value; else delete d.i18n.te[el.dataset.te];
+      markBuilderDirty();
+    }));
+    $('#te-auto').addEventListener('click', async (e) => {
+      const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="spinner"></span> Translating…';
+      try {
+        const res = await api('POST', `/tenants/${state.tenantId}/translate`, { flow: d, onlyMissing: !!done });
+        d.i18n = { te: res.te }; markBuilderDirty(); renderTeluguCard();
+        toast('Telugu ready — check it, then Save & publish', res.skipped?.length ? `${res.skipped.length} text(s) were too long for WhatsApp or lost a {placeholder} — they stay in English; you can type them in.` : 'Every text was translated.', { timeout: 9000 });
+      } catch (x) { toast('Could not translate', x.message, { kind: 'error' }); b.disabled = false; b.textContent = 'Auto-translate to Telugu'; }
+    });
   }
 
   /** <option>s for picking a product/service (only ones with photos when photosOnly). */
@@ -1501,7 +2386,7 @@
     const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     return out.sort((a, b) => a - b).map((at) => { const t = at.toLocaleTimeString([], { hour: 'numeric', minute: at.getMinutes() ? '2-digit' : undefined }); return sameDay(at, tomorrow) ? `Tomorrow, ${t}` : `${at.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}, ${t}`; });
   }
-  const SAMPLE = { name: 'Priya Sharma', email: 'priya@example.com', phone: '+91 98765 43210', number: '29', date: '15 Dec', text: 'I would like to know more.', location: '📍 Kokapet, Hyderabad 500075' };
+  const SAMPLE = { name: 'Priya Sharma', email: 'priya@example.com', phone: '+91 98765 43210', number: '29', date: '15 Dec', text: 'I would like to know more.', location: '📍 Kokapet, Hyderabad 500075', file: '📄 Priya_Sharma_Resume.pdf' };
   function renderFlowPreview() {
     const el = $('#preview'); if (!el) return;
     const d = state.builder.draft; const p = state.tenant.profile || {};
@@ -1566,6 +2451,7 @@
     coaching: { title: 'Courses', one: 'course', ex: ['JEE Foundation', '₹45,000 / year', 'Class 9–10', 'Weekend batches, online or at the centre'] },
     retail: { title: 'Products', one: 'product', ex: ['Cotton Kurta', '₹899', 'Women', 'Sizes S–XXL, 5 colours'] },
     software: { title: 'Services & packages', one: 'service', ex: ['Custom MVP / Web Portal', 'from ₹5 Lakh', 'Fixed scope', 'UI/UX, full-stack build, deployment, 100% source ownership'] },
+    placement: { title: 'Job openings', one: 'opening', ex: ['Java Developer (Fresher)', '₹3.5 – 5 LPA', 'IT / Software', 'B.Tech 2024/25, Java + SQL, Hyderabad, 5 openings'] },
     general: { title: 'Products & services', one: 'item', ex: ['Website design', 'from ₹15,000', 'Services', '5 pages, mobile friendly, 2 weeks'] },
   };
   // Products & services belong to one layout (flow template). Customers see the selected layout's items.
@@ -1749,6 +2635,7 @@
             : fd.type === 'map' ? `<input class="input" name="d_${fd.key}" maxlength="500" inputmode="url" value="${esc(item?.details?.[fd.key] || '')}" placeholder="${esc(fd.placeholder || '')}" /><span class="hint">In Google Maps: open the site → Share → Copy link. Customers get it in the photo caption, and the flow's location step sends this pin.</span>`
             : `<input class="input" name="d_${fd.key}" maxlength="80" ${fd.key === 'pincode' ? 'inputmode="numeric" pattern="\\d{6}"' : ''} value="${esc(item?.details?.[fd.key] || '')}" placeholder="${esc(fd.placeholder || '')}" />`}</label>`).join('')}
           <label class="field span-2"><span>Description <span class="muted">(optional)</span></span><textarea name="description" rows="3" maxlength="500" placeholder="${esc(w.ex[3])}">${esc(item?.description || '')}</textarea><span class="hint">Sent in the photo caption with the name, price and details above. The AI uses all of it to answer questions.</span></label>
+          <label class="field span-2"><span>Description in Telugu <span class="muted">(optional — filled in automatically)</span></span><textarea name="d_te_description" rows="3" maxlength="700" placeholder="Telugu customers see this. Leave empty and it is translated for you within a few minutes.">${esc(item?.details?.te_description || '')}</textarea></label>
         </div><p class="form-error" id="item-error"></p></div>
       <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" type="submit">${icon('check')}${isNew ? 'Add' : 'Save'}</button></div></form>`, {
       wide: true,
@@ -1766,7 +2653,9 @@
           e.preventDefault(); const f = e.target; const btn = $('button[type=submit]', f); btn.disabled = true;
           const fd = new FormData();
           for (const k of ['name', 'price', 'category', 'description']) fd.append(k, f[k].value);
-          fd.append('details', JSON.stringify(Object.fromEntries(itemFieldsOf(layout).map((x) => [x.key, f[`d_${x.key}`]?.value || '']))));
+          const teDesc = f.d_te_description?.value.trim() || '';
+          fd.append('details', JSON.stringify({ ...Object.fromEntries(itemFieldsOf(layout).map((x) => [x.key, f[`d_${x.key}`]?.value || ''])),
+            ...(teDesc ? { te_description: teDesc, te_src: teDesc === (item?.details?.te_description || '') ? (item?.details?.te_src ?? f.description.value.trim()) : f.description.value.trim() } : {}) }));
           fd.append('active', f.active.checked ? 'true' : 'false');
           if (isNew) fd.append('layout', savedLayout());
           if (photo) fd.append('image', photo);
@@ -1803,6 +2692,9 @@
               <label class="field"><span>Extra instructions <span class="muted">(optional)</span></span><textarea name="instructions" rows="4" maxlength="2000" placeholder="e.g. Always mention our free parking. Never discuss discounts — hand over to the team instead.">${esc(a.instructions || '')}</textarea></label>
               <div class="grid-2"><label class="field"><span>Max AI replies per day</span><input class="input" name="dailyLimit" type="number" min="0" max="20000" value="${esc(a.dailyLimit ?? 300)}" /><span class="hint">Controls cost. After this the bot uses its normal replies.</span></label>
                 <label class="field"><span>After the flow is finished</span><label class="switch" style="margin-top:8px"><input type="checkbox" name="answerAfterFlow" ${a.answerAfterFlow !== false ? 'checked' : ''} /><span class="track"></span>Keep answering questions</label></label></div>
+              <label class="field"><span>Language your customers speak in voice notes</span>
+                <select name="voiceLanguage">${[['te', 'Telugu'], ['ta', 'Tamil'], ['kn', 'Kannada'], ['ml', 'Malayalam'], ['mr', 'Marathi'], ['gu', 'Gujarati'], ['bn', 'Bengali'], ['pa', 'Punjabi'], ['or', 'Odia'], ['ur', 'Urdu'], ['hi', 'Hindi only'], ['en', 'English only'], ['auto', 'Detect automatically']].map(([v, l]) => `<option value="${v}" ${(a.voiceLanguage || 'te') === v ? 'selected' : ''}>${l}${v.length === 2 && !['hi', 'en'].includes(v) ? ' (plus English & Hindi)' : ''}</option>`).join('')}</select>
+                <span class="hint">Voice notes are written down in this language. Indian languages sound alike to the speech engine, so this stops Telugu being written as Tamil or Gujarati.</span></label>
               <div class="field"><span>When the AI answers</span>
                 <div class="seg" role="radiogroup" style="display:flex;gap:16px;margin-top:6px">
                   <label class="row" style="gap:6px"><input type="radio" name="schedule" value="always" ${a.schedule !== 'hours' ? 'checked' : ''} />24/7 (always)</label>
@@ -1824,7 +2716,7 @@
               <div id="ai-a"></div></div></div>
         </div></div></div>`;
     const form = $('#ai-form');
-    const readForm = () => ({ enabled: $('#ai-enabled').checked, tone: form.tone.value, instructions: form.instructions.value, dailyLimit: Number(form.dailyLimit.value), answerAfterFlow: form.answerAfterFlow.checked, schedule: form.querySelector('[name=schedule]:checked')?.value || 'always', hoursFrom: form.hoursFrom.value, hoursTo: form.hoursTo.value, days: [...form.querySelectorAll('[name=days]:checked')].map((x) => Number(x.value)) });
+    const readForm = () => ({ enabled: $('#ai-enabled').checked, tone: form.tone.value, instructions: form.instructions.value, dailyLimit: Number(form.dailyLimit.value), answerAfterFlow: form.answerAfterFlow.checked, voiceLanguage: form.voiceLanguage.value, schedule: form.querySelector('[name=schedule]:checked')?.value || 'always', hoursFrom: form.hoursFrom.value, hoursTo: form.hoursTo.value, days: [...form.querySelectorAll('[name=days]:checked')].map((x) => Number(x.value)) });
     form.addEventListener('input', () => { state.aiDraft.draft = readForm(); state.aiDraft.dirty = true; });
     form.addEventListener('change', (e) => { if (e.target.name === 'schedule') $('#ai-hours').hidden = e.target.value !== 'hours'; });
     const save = async (okMsg) => {
@@ -2035,7 +2927,7 @@
   async function renderClients() {
     if (!state.templates.length) { try { state.templates = (await api('GET', '/templates')).data; } catch { /* */ } }
     $('#page').innerHTML = `<div class="page-inner">
-      <div class="page-head"><div><h1>Businesses</h1><p>Every business connected to this Agent Desk.</p></div><span class="spacer"></span><button class="btn primary" id="new-client">${icon('plus')}New business</button></div>
+      <div class="page-head"><div><h1>Businesses</h1><p>Every business connected to Bluxury WhatsApp AI.</p></div><span class="spacer"></span><button class="btn primary" id="new-client">${icon('plus')}New business</button></div>
       <div class="clients" id="client-list"></div></div>`;
     const list = $('#client-list');
     const tplName = (k) => state.templates.find((t) => t.key === k)?.name || k;
@@ -2090,6 +2982,94 @@
   // ============================================================
   // Activity log
   // ============================================================
+  // ============================================================
+  // Team & security: one key per person, roles, 2-step sign-in, who did what
+  // ============================================================
+  const teamState = { scope: null };
+  async function renderTeam() {
+    const scope = teamState.scope || (isAdmin() && !state.tenantId ? 'admin' : state.tenantId);
+    teamState.scope = scope;
+    $('#page').innerHTML = `<div class="page-inner"><div class="page-head"><div><h1>Team & security</h1><p>One key per person, 2-step sign-in, and a record of who did what.</p></div></div>
+      <div id="team-body"><div class="skeleton" style="height:200px"></div></div></div>`;
+    let d;
+    try { d = await api('GET', `/team/${scope}`); }
+    catch (x) { $('#team-body').innerHTML = `<div class="banner amber">${icon('info')}<div>${esc(x.message)}</div></div>`; return; }
+    const me = d.me || state.auth;
+    const when = (t) => (t ? new Date(t).toLocaleString() : '—');
+    const people = d.members.filter((m) => !m.revokedAt);
+    $('#team-body').innerHTML = `
+      ${isAdmin() ? `<div class="row wrap" style="gap:8px;margin-bottom:12px"><span class="muted small">Team of</span>
+        <select id="team-scope" style="width:auto">${state.tenantId ? `<option value="${esc(state.tenantId)}" ${scope === state.tenantId ? 'selected' : ''}>${esc(bizName())}</option>` : ''}<option value="admin" ${scope === 'admin' ? 'selected' : ''}>Bluxury staff (all businesses)</option></select></div>` : ''}
+      <div class="overview-grid"><div class="stack">
+        <div class="card"><div class="card-head"><span class="section-icon">${icon('users')}</span><div><h2>People</h2><p>Each person signs in with their own key. Removing someone signs them out everywhere at once.</p></div></div>
+          <div class="card-body stack">
+            ${people.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Role</th><th>2-step</th><th>Last active</th><th></th></tr></thead><tbody>
+              ${people.map((m) => `<tr><td data-label="Name"><strong>${esc(m.name)}</strong>${m.id === me.memberId ? ' <span class="pill plain">You</span>' : ''}</td><td data-label="Role">${m.role === 'agent' ? 'Agent' : 'Owner'}</td>
+                <td data-label="2-step">${m.twoStep ? '<span class="pill d-READ">On</span>' : '<span class="pill plain">Off</span>'}</td><td data-label="Last active">${esc(when(m.lastUsedAt))}</td>
+                <td>${m.id === me.memberId ? '' : `<button class="btn sm ghost danger" data-revoke="${esc(m.id)}">${icon('trash', 'sm')}Remove</button>`}</td></tr>`).join('')}
+            </tbody></table></div>` : '<p class="muted">No personal keys yet — everyone uses the shared key. Add each person below.</p>'}
+            <form id="team-add" class="row wrap" style="gap:8px;align-items:flex-end">
+              <label class="field" style="flex:1;min-width:160px"><span>Name</span><input class="input" name="name" maxlength="60" required placeholder="e.g. Ravi (sales)" /></label>
+              <label class="field" style="width:auto"><span>Role</span><select name="role" style="width:auto"><option value="agent">Agent — inbox, leads, bookings</option><option value="owner">Owner — everything</option></select></label>
+              <button class="btn primary">${icon('plus', 'sm')}Add person</button></form>
+            <div id="team-new-key"></div>
+          </div></div>
+        ${scope !== 'admin' ? `<div class="card"><div class="card-head"><span class="section-icon amber">${icon('key')}</span><div><h2>Shared business key</h2><p>${d.sharedKeyOn ? 'On — anyone with it can sign in. Turn it off once everyone has a personal key.' : 'Off — only personal keys work.'}</p></div></div>
+          ${d.sharedKeyOn ? `<div class="card-body"><button class="btn danger" id="shared-off">${icon('key', 'sm')}Turn off the shared key</button><p class="hint">Needs at least one owner with a personal key. You can create a new shared key later in Settings.</p></div>` : ''}</div>` : ''}
+      </div><div class="stack">
+        <div class="card"><div class="card-head"><span class="section-icon green">${icon('shield')}</span><div><h2>Your 2-step sign-in</h2><p>A 6-digit code from an authenticator app (Google or Microsoft Authenticator) is needed to sign in, so a stolen key alone is useless.</p></div></div>
+          <div class="card-body stack" id="twostep">${!me.memberId ? '<p class="muted">You are signed in with a shared key. Ask an owner to add you here, sign in with your personal key, then turn this on.</p>'
+            : me.twoStep ? `<div class="banner green">${icon('check')}<div><strong>On</strong> for ${esc(me.memberName)}.</div></div><div class="row wrap" style="gap:8px"><input class="input" id="tfa-off-code" inputmode="numeric" maxlength="6" placeholder="Code to turn off" style="max-width:180px" /><button class="btn" id="tfa-off">Turn off</button></div>`
+            : `<button class="btn primary" id="tfa-start">${icon('shield', 'sm')}Turn on 2-step sign-in</button>`}</div></div>
+        <div class="card"><div class="card-head"><span class="section-icon">${icon('activity')}</span><div><h2>Who did what</h2><p>Sign-ins and every change, newest first.</p></div></div>
+          <div class="card-body">${d.activity.length ? `<ul class="activity-list" style="list-style:none;margin:0;padding:0;display:grid;gap:8px">${d.activity.map((a) => `<li><strong>${esc(a.actor)}</strong> — ${esc(a.action)}${a.detail ? ` <span class="muted small">(${esc(a.detail)})</span>` : ''}<br><span class="muted small">${esc(when(a.at))}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing yet.</p>'}</div></div>
+      </div></div>`;
+    hydrateIcons($('#team-body'));
+    $('#team-scope')?.addEventListener('change', (e) => { teamState.scope = e.target.value; renderTeam(); });
+    $('#team-add').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.currentTarget;
+      try {
+        const { key, member } = await api('POST', `/team/${scope}`, { name: f.name.value.trim(), role: f.role.value });
+        $('#team-new-key').innerHTML = `<div class="banner green">${icon('key')}<div><strong>Key for ${esc(member.name)} — copy it now, it is shown only once.</strong>
+          <div class="row" style="gap:8px;margin-top:8px"><input class="input" readonly value="${esc(key)}" id="new-key" /><button class="btn" id="copy-key" type="button">${icon('copy', 'sm')}Copy</button></div>
+          <span class="hint">Send it to them privately. They sign in with it and can then turn on 2-step sign-in.</span></div></div>`;
+        hydrateIcons($('#team-new-key'));
+        $('#copy-key').addEventListener('click', () => { navigator.clipboard?.writeText(key); toast('Key copied'); });
+        f.reset();
+      } catch (x) { toast('Could not add', x.message, { kind: 'error' }); }
+    });
+    $$('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm('Remove this person? Their key stops working and they are signed out everywhere.')) return;
+      try { await api('DELETE', `/team/${scope}/${b.dataset.revoke}`); toast('Removed'); renderTeam(); } catch (x) { toast('Could not remove', x.message, { kind: 'error' }); }
+    }));
+    $('#shared-off')?.addEventListener('click', async () => {
+      if (!confirm('Turn off the shared key? Only personal keys will work. Anyone signed in with the shared key is signed out within 12 hours (or 30 days if they chose to stay signed in).')) return;
+      try { await api('POST', `/tenants/${scope}/shared-key/off`); toast('Shared key turned off'); renderTeam(); } catch (x) { toast('Could not turn off', x.message, { kind: 'error' }); }
+    });
+    $('#tfa-start')?.addEventListener('click', async () => {
+      try {
+        const { secret, uri } = await api('POST', '/me/2fa/start');
+        const box = $('#twostep');
+        box.innerHTML = `<ol style="margin:0;padding-left:18px;display:grid;gap:6px"><li>Open <strong>Google Authenticator</strong> or <strong>Microsoft Authenticator</strong> on your phone.</li>
+          <li>Scan this code, or add an account with the key <code style="word-break:break-all">${esc(secret)}</code> (on this phone: <a href="${esc(uri)}">open in the app</a>).</li><li>Type the 6-digit code it shows:</li></ol>
+          <div id="tfa-qr" style="margin:6px 0"></div>
+          <div class="row wrap" style="gap:8px"><input class="input" id="tfa-code" inputmode="numeric" maxlength="6" placeholder="123456" style="max-width:160px" /><button class="btn primary" id="tfa-confirm">Turn on</button></div>`;
+        try {
+          if (!window.qrcode) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'https://unpkg.com/qrcode-generator@1.4.4/qrcode.js'; s.onload = ok; s.onerror = no; document.head.appendChild(s); });
+          const q = window.qrcode(0, 'M'); q.addData(uri); q.make(); $('#tfa-qr').innerHTML = q.createSvgTag({ cellSize: 4, margin: 2 });
+        } catch { /* the key and link above still work */ }
+        $('#tfa-confirm').addEventListener('click', async () => {
+          try { await api('POST', '/me/2fa/confirm', { code: $('#tfa-code').value.trim() }); state.auth.twoStep = true; toast('2-step sign-in is on', 'Next time you sign in you will be asked for a code.'); renderTeam(); }
+          catch (x) { toast('Not turned on', x.message, { kind: 'error' }); }
+        });
+      } catch (x) { toast('Could not start', x.message, { kind: 'error' }); }
+    });
+    $('#tfa-off')?.addEventListener('click', async () => {
+      try { await api('POST', '/me/2fa/disable', { code: $('#tfa-off-code').value.trim() }); state.auth.twoStep = false; toast('2-step sign-in is off'); renderTeam(); }
+      catch (x) { toast('Not turned off', x.message, { kind: 'error' }); }
+    });
+  }
+
   function renderActivity() {
     let logs = [];
     try { logs = JSON.parse(store.get(LOG_KEY)) || []; } catch { logs = []; }
@@ -2110,4 +3090,29 @@
   });
   setInterval(() => { if (state.route.page === 'inbox' && state.inbox?.lead && !$('#reply-text')?.value) renderComposer(); }, 60e3);
   if (getKey()) startSession(); else showLogin();
+
+  // New release while this tab is open: say so with a Reload button (checked every 5 minutes and when the tab comes back).
+  (() => {
+    let first = null; let shown = false;
+    const check = async () => {
+      if (shown || document.visibilityState !== 'visible') return;
+      try {
+        const r = await fetch('/app.js', { method: 'HEAD', cache: 'no-store' });
+        const tag = r.headers.get('etag'); if (!tag) return;
+        if (first === null) { first = tag; return; }
+        if (tag === first) return;
+        shown = true;
+        const bar = document.createElement('div');
+        bar.setAttribute('role', 'status');
+        bar.style.cssText = 'position:fixed;left:50%;bottom:84px;transform:translateX(-50%);z-index:9999;display:flex;gap:12px;align-items:center;padding:10px 14px;border-radius:12px;background:#111827;color:#fff;box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:14px;max-width:92vw';
+        bar.innerHTML = '<span>A new version of the app is ready.</span><button class="btn sm primary" type="button">Reload</button>';
+        bar.querySelector('button').addEventListener('click', () => { if (confirmLeave()) location.reload(); });
+        document.body.appendChild(bar);
+      } catch { /* offline: try later */ }
+    };
+    check();
+    setInterval(check, 5 * 60e3);
+    document.addEventListener('visibilitychange', check);
+  })();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=7', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
 })();

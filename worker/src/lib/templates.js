@@ -41,9 +41,10 @@ export const TEMPLATES = [
           ['BUDGET_TIER_3', '₹1.8 Cr+', '₹1.8 Cr+', 'Corner Units & Penthouses'],
         ], { setStatus: 'QUALIFIED', forceList: true, listHeader: 'Select Your Budget', listButton: 'View Budget Tiers', listSection: 'Investment Bracket' }),
         send('brochure', 'document', 'Here is the verified master plan and floor blueprint for *{business}*.'),
+        question('name', 'name', 'Name', 'May I know your name for the visit pass? 😊', 'name'),
         slots('visit', 'visit', 'Site visit', 'Early-bird pricing is locked via an in-person Experience Centre visit. Select a convenient time slot:', WEEKEND),
         send('pin', 'location'),
-        finish('done', '✅ *VIP Site Visit Pass Confirmed!*\n\n• *Project:* {project}\n• *Area:* {area}\n• *Scheduled Slot:* {visit}\n• *Site Address:* {address}\n\nOur Senior Property Advisor will welcome you at the reception. Show this message at the security gate for reserved parking.'),
+        finish('done', '✅ *VIP Site Visit Pass Confirmed!*\n\n• *Name:* {name}\n• *Project:* {project}\n• *Area:* {area}\n• *Scheduled Slot:* {visit}\n• *Site Address:* {address}\n\n📞 Our property advisor will call you shortly to confirm your visit.\n\nOur Senior Property Advisor will welcome you at the reception. Show this message at the security gate for reserved parking.'),
       ],
       messages: { ...DEFAULT_MESSAGES, completed: 'Our Property Consultant is reviewing your visit file for *{business}*. For immediate help, call: +{adminPhone}.' },
     },
@@ -156,6 +157,58 @@ export const TEMPLATES = [
     },
   },
   {
+    // Third-party recruitment / placement consultancy: candidates register, upload a resume, book an HR screening call.
+    // Employers can also send a hiring requirement (last branch).
+    key: 'placement', name: 'Hiring / placement agency', icon: 'users',
+    description: 'Candidate profile: qualification, experience, job role, location, skills, resume upload, HR screening call. Employers can post openings.',
+    flow: {
+      steps: [
+        choice('start', 'looking_for', 'Looking for', 'Welcome to *{business}* 💼\nWe place freshers and experienced candidates with our hiring partner companies — *100% free for candidates*.\n\nHow can we help you today?', [
+          ['OPT_JOB', 'Find a job', 'Full-time job'],
+          ['OPT_INTERN', 'Internship', 'Internship'],
+          ['OPT_EMPLOYER', 'I want to hire', 'Employer (hiring)', '', 'emp_company'],
+        ], { setStatus: 'ENGAGED' }),
+        question('name', 'name', 'Name', "Great! Let's create your *candidate profile* 📝\nPlease type your *full name* (as on your resume).", 'name'),
+        choice('qualification', 'qualification', 'Qualification', 'Thanks {name}! What is your *highest qualification*?', [
+          ['OPT_Q_SSC', '10th / 12th', '10th / 12th'],
+          ['OPT_Q_DIP', 'Diploma / ITI', 'Diploma / ITI'],
+          ['OPT_Q_BTECH', 'B.Tech / B.E.', 'B.Tech / B.E.'],
+          ['OPT_Q_DEG', 'B.Com / B.Sc / BA / BBA', 'Degree (B.Com / B.Sc / BA / BBA)'],
+          ['OPT_Q_PG', 'MBA / MCA / M.Tech', 'Post-graduate (MBA / MCA / M.Tech)'],
+          ['OPT_Q_OTHER', 'Other', 'Other'],
+        ], { forceList: true, listHeader: 'Your qualification', listButton: 'Select', listSection: 'Qualification' }),
+        question('stream', 'stream', 'Branch & year', 'Which *branch / specialisation* and *year of passing*?\ne.g. _CSE, 2025_ or _B.Com Computers, 2024_', 'text'),
+        choice('experience', 'experience', 'Experience', 'How much *work experience* do you have?', [
+          ['OPT_E_FRESH', 'Fresher', 'Fresher'],
+          ['OPT_E_1_3', '1–3 years', '1–3 years'],
+          ['OPT_E_3P', '3+ years', '3+ years'],
+        ]),
+        choice('role', 'role', 'Job role', 'Which *job role* are you interested in?', [
+          ['OPT_R_IT', 'IT / Software', 'IT / Software developer', 'Developer, testing, support'],
+          ['OPT_R_BPO', 'BPO / Customer support', 'BPO / Customer support', 'Voice & non-voice process'],
+          ['OPT_R_SALES', 'Sales & marketing', 'Sales & marketing', 'Field sales, inside sales, digital'],
+          ['OPT_R_BANK', 'Banking & finance', 'Banking & finance', 'Accounts, banking, insurance'],
+          ['OPT_R_CORE', 'Core engineering', 'Core engineering', 'Mechanical, civil, electrical'],
+          ['OPT_R_HR', 'HR & admin', 'HR & admin', 'HR executive, front office, admin'],
+        ], { setStatus: 'QUALIFIED', forceList: true, listHeader: 'Current openings', listButton: 'View job roles', listSection: 'Job roles' }),
+        choice('job_location', 'job_location', 'Preferred location', 'Where would you like to work? 📍', [
+          ['OPT_L_HYD', 'Hyderabad'], ['OPT_L_BLR', 'Bengaluru'], ['OPT_L_CHN', 'Chennai'], ['OPT_L_ANY', 'Anywhere / Remote', 'Anywhere / Remote'],
+        ]),
+        question('skills', 'skills', 'Key skills', 'What are your *key skills*? 💡\ne.g. _Java, Python, Excel, Tally, English communication_', 'text'),
+        question('email', 'email', 'Email', 'Please type your *email address* so our recruiters can send interview details. 📧', 'email'),
+        question('resume', 'resume', 'Resume', '📄 Please upload your *resume* here (PDF or Word).\nTap 📎 → *Document* and pick your resume. A clear photo also works.\n\nNo resume yet? Reply *later*.', 'file'),
+        slots('screening', 'screening', 'HR screening call', 'Almost done! 🎯 Book your *free HR screening call* with our recruiter:', WORKDAYS),
+        finish('done', '✅ *Candidate profile registered!*\n\n• *Name:* {name}\n• *Looking for:* {looking_for}\n• *Qualification:* {qualification} ({stream})\n• *Experience:* {experience}\n• *Job role:* {role}\n• *Location:* {job_location}\n• *Resume:* {resume}\n• *HR call:* {screening}\n\n📞 Our recruiter will call you at this time and match your profile with current openings.\n\n⚠️ *{business} never asks candidates for money.* If anyone asks you for a fee in our name, please report it to +{adminPhone}.'),
+        // Employer branch
+        question('emp_company', 'emp_company', 'Hiring company', 'Thanks for choosing *{business}* 🤝 What is your *company name*?', 'text'),
+        question('emp_need', 'emp_need', 'Hiring need', 'Which *roles* do you need, *how many* people, and in which *location*?\ne.g. _10 telecallers, Hyderabad, 2 LPA_', 'text', { setStatus: 'QUALIFIED' }),
+        question('emp_contact', 'emp_contact', 'Employer contact', 'Your *name and email / phone* so our account manager can share profiles?', 'text'),
+        finish('emp_done', '✅ *Hiring requirement received!*\n\n• *Company:* {emp_company}\n• *Requirement:* {emp_need}\n• *Contact:* {emp_contact}\n\nOur account manager will share screened profiles within 48 hours. Call +{adminPhone} for urgent hiring.'),
+      ],
+      messages: { ...DEFAULT_MESSAGES, completed: 'Thanks {name}! Our recruitment team at *{business}* has your profile and will call you about matching openings. For anything urgent, call +{adminPhone}.' },
+    },
+  },
+  {
     key: 'general', name: 'General enquiry', icon: 'chat',
     description: 'Name, what they need, best time to call.',
     flow: {
@@ -176,7 +229,7 @@ export const getTemplate = (key) => TEMPLATES.find((t) => t.key === key) || TEMP
 export const flowFromTemplate = (key) => ({ enabled: true, template: getTemplate(key).key, ...JSON.parse(JSON.stringify(getTemplate(key).flow)) });
 
 // The question in each template that lists what the business sells; filled from Products & Services.
-const PRODUCT_STEP = { real_estate: 'home', clinic: 'dept', salon: 'service', coaching: 'course', retail: 'category', software: 'service' };
+const PRODUCT_STEP = { real_estate: 'home', clinic: 'dept', salon: 'service', coaching: 'course', retail: 'category', software: 'service', placement: 'role' };
 
 /** Fits a name into a WhatsApp button/list title, cutting at a word: "JEE Crash Course with…". */
 const shorten = (name, max) => {
