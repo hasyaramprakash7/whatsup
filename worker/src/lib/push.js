@@ -106,20 +106,20 @@ const ensureTable = (env) => (tableReady ||= env.DB.batch([
   env.DB.prepare('CREATE INDEX IF NOT EXISTS push_subscriptions_scope ON push_subscriptions (scope)'),
 ]).then(async () => {
   // Delivery tracking (migrations/0008_push_health.sql); added here too so it works before the migration runs.
-  for (const col of ['pending_at INTEGER', 'ack_at INTEGER', "health TEXT", 'health_delay_ms INTEGER', 'health_at INTEGER', 'slow_count INTEGER NOT NULL DEFAULT 0']) {
+  for (const col of ['pending_at INTEGER', 'ack_at INTEGER', "health TEXT", 'health_delay_ms INTEGER', 'health_at INTEGER', 'slow_count INTEGER NOT NULL DEFAULT 0', 'member_id TEXT']) {
     await env.DB.prepare(`ALTER TABLE push_subscriptions ADD COLUMN ${col}`).run().catch(() => {}); // already there
   }
 }).catch((err) => { tableReady = null; throw err; }));
 const parsePrefs = (s) => { try { return { ...JSON.parse(s || '{}') }; } catch { return {}; } };
 
-export async function saveSubscription(env, { scope, endpoint, p256dh, auth, prefs, userAgent }) {
+export async function saveSubscription(env, { scope, endpoint, p256dh, auth, prefs, userAgent, memberId = null }) {
   await ensureTable(env);
   const now = new Date().toISOString();
-  await env.DB.prepare(`INSERT INTO push_subscriptions (endpoint, scope, p256dh, auth, prefs, user_agent, created_at, updated_at, fail_count)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+  await env.DB.prepare(`INSERT INTO push_subscriptions (endpoint, scope, p256dh, auth, prefs, user_agent, created_at, updated_at, fail_count, member_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
     ON CONFLICT (endpoint) DO UPDATE SET scope = excluded.scope, p256dh = excluded.p256dh, auth = excluded.auth, prefs = excluded.prefs,
-      user_agent = excluded.user_agent, updated_at = excluded.updated_at, fail_count = 0`)
-    .bind(endpoint, scope, p256dh, auth, JSON.stringify(prefs || {}), String(userAgent || '').slice(0, 200), now, now).run();
+      user_agent = excluded.user_agent, updated_at = excluded.updated_at, fail_count = 0, member_id = excluded.member_id`)
+    .bind(endpoint, scope, p256dh, auth, JSON.stringify(prefs || {}), String(userAgent || '').slice(0, 200), now, now, memberId || null).run();
 }
 export const deleteSubscription = async (env, endpoint) => { await ensureTable(env); return env.DB.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').bind(endpoint).run(); };
 export async function getSubscription(env, endpoint) {
@@ -176,12 +176,13 @@ export function deliveryHealth(row, now = Date.now()) {
  * Notifies every phone/computer that turned notifications on for this business (and admins, who see all).
  * kind: message | booking | handoff | broadcast. Never throws.
  */
-export async function notifyTenant(env, tenantId, kind, { title, body, url, tag, businessName }) {
+export async function notifyTenant(env, tenantId, kind, { title, body, url, tag, businessName, assignedTo = null }) {
   if (!pushConfigured(env)) return 0;
   try {
     await ensureTable(env);
     const { results } = await env.DB.prepare("SELECT * FROM push_subscriptions WHERE scope = ? OR scope = '*'").bind(String(tenantId)).all();
-    const subs = results.filter((s) => parsePrefs(s.prefs)[kind] !== false);
+    // A phone signed in as an agent: only that agent's leads (and never broadcast reports).
+    const subs = results.filter((s) => parsePrefs(s.prefs)[kind] !== false && (!s.member_id || (kind !== 'broadcast' && s.member_id === assignedTo)));
     if (!subs.length) return 0;
     let sent = 0;
     await Promise.all(subs.map(async (s) => {

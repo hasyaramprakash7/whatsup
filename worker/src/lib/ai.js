@@ -1,4 +1,24 @@
 import { detailPairs } from './itemfields.js';
+import { LANG_BY_CODE, isLang } from './i18n/languages.js';
+import { translateWithEnv, TRANSLATE_MODEL } from './i18n/translate.js';
+
+/** Already written in that language's own script (the model sometimes ignores the "English" rule): kept as it is. */
+const SCRIPT_OF = { hi: /[ऀ-ॿ]/, mr: /[ऀ-ॿ]/, ne: /[ऀ-ॿ]/, mai: /[ऀ-ॿ]/, kok: /[ऀ-ॿ]/, doi: /[ऀ-ॿ]/, brx: /[ऀ-ॿ]/, sa: /[ऀ-ॿ]/,
+  bn: /[ঀ-৿]/, as: /[ঀ-৿]/, mni: /[ঀ-৿]/, te: /[ఀ-౿]/, ta: /[஀-௿]/, kn: /[ಀ-೿]/, ml: /[ഀ-ൿ]/,
+  gu: /[઀-૿]/, pa: /[਀-੿]/, or: /[଀-୿]/, ur: /[؀-ۿ]/, ks: /[؀-ۿ]/, sd: /[؀-ۿ]/, sat: /[᱐-᱿]/ };
+/** An English reply in the customer's language; if the translation fails, the plain translation, else the English. */
+export async function inLanguage(env, lang, english) {
+  if (!isLang(lang) || lang === 'en' || !env.AI) return english;
+  if (SCRIPT_OF[lang]?.test(english)) return english;
+  try {
+    const [safe] = await translateWithEnv(env, lang, [english]);
+    if (safe) return safe;
+    const r = await env.AI.run(TRANSLATE_MODEL, { text: [english], target_language: LANG_BY_CODE[lang].it2 });
+    const plain = String(r?.translations?.[0] || '').trim();
+    if (plain && SCRIPT_OF[lang]?.test(plain)) return plain;
+  } catch (err) { console.warn('[AI] translation failed:', err.message); }
+  return english;
+}
 const where = (it) => (it.details?.address ? ` | location: ${it.details.address}` : '') + (it.km != null ? ` | distance from customer: ${it.km < 1 ? '<1' : Math.round(it.km)} km` : '');
 // Workers AI assistant: answers from the business's own profile, maps typed replies to options,
 // and hands over to a person when it can't help. Always returns structured JSON.
@@ -58,8 +78,8 @@ function systemPrompt(tenant, aiCfg, pending, catalog, customerPlace = null, off
     items ? '- BUDGET: when the customer says their budget (e.g. "20 lakhs", "2 crores", "50 L"), compare it with the prices above: answer with the products that fit or come closest (cheapest first, at most 3; put their ids in "item_ids") and say so in one line. A low budget is never a reason to hand over.' : '',
     '- Opinions like "is it good?", "is it worth it?": answer only with the facts above (features, location, possession, availability) — never promise returns, appreciation or quality you were not told about.',
     '- If the answer is not in the information, or the customer asks for a person, a call, a complaint or anything sensitive, use action "handoff" and say a team member will contact them.',
-    language === 'te'
-      ? '- The customer speaks Telugu: ALWAYS reply in simple, everyday Telugu (Telugu script), even if they write in English letters. Keep project names, prices, numbers and common English words (BHK, site visit, project) as they are. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*). The same rule applies in Telugu: state ONLY facts written in the business information above; if something (schools, hospitals, distances, offers, loans, amenities…) is not written there, do NOT say yes or no — say our team will confirm it (action "handoff" if they insist).'
+    language && language !== 'en' && LANG_BY_CODE[language]
+      ? `- The customer speaks ${LANG_BY_CODE[language].name} (they may write in English letters). Write "reply" in simple, clear ENGLISH: it is translated into ${LANG_BY_CODE[language].name} automatically by a translation system, so never write it in ${LANG_BY_CODE[language].name} yourself. Put project / product names between *stars* exactly as written above, so they are not translated. Keep replies short: 1–3 sentences, plain WhatsApp text. State ONLY facts written in the business information above; if something (schools, hospitals, distances, offers, loans, amenities…) is not written there, do NOT say yes or no — say our team will confirm it (action "handoff" if they insist).`
       : language === 'en'
         ? '- Reply in English. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*).'
         : '- Reply in the same language the customer writes in. Keep replies short: 1–3 sentences, plain WhatsApp text (you may use *bold*).',
@@ -138,6 +158,8 @@ export async function aiDecide(env, { tenant, aiCfg, pending, history, catalog =
   for (const o of pending?.options || []) if (o.id) shown = shown.split(o.id).join(o.title);
   shown = shown.replace(/\b(?:SLOT|AREA|ITEM|OPT|LANG|LOC)_[A-Za-z0-9_]+\b|\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/g, '').replace(/\(\s*\)/g, '').replace(/\s+([,.!?])/g, '$1').replace(/[ \t]{2,}/g, ' ').trim();
   reply = shown;
+  // Into the customer's language with the translation model (exact spelling in every Indian language).
+  if (reply && language && language !== 'en' && LANG_BY_CODE[language]) reply = await inLanguage(env, language, reply);
   const sendDocument = out.send_document === true && !!tenant.profile?.documentUrl;
   const optionId = out.option_id ? String(out.option_id) : null;
   if (out.action === 'select' && !(pending && pending.options.some((o) => o.id === optionId))) {

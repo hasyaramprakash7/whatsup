@@ -2,6 +2,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup, all } from './helpers.js';
+import { TENANT } from './fixtures/realestate.js';
 
 let newChat, ai;
 before(async () => { ({ newChat, ai } = await setup()); });
@@ -13,14 +14,48 @@ async function toTimeStep(c, { area = 'Kokapet', project = 'Skyline Towers 2', b
   return c.text(name);
 }
 
-test('unknown language: "hi" asks English / Telugu once', async () => {
+test('unknown language: "hi" asks once, with every Indian language (9 a page + "More languages")', async () => {
   const c = newChat();
   const r = await c.text('hi');
   assert.match(r[0].text, /choose your language/);
-  assert.deepEqual(r[0].options.map((o) => o.id), ['LANG_en', 'LANG_te']);
-  const r2 = await c.choose('తెలుగు');
+  assert.match(r[0].text, /कृपया अपनी भाषा चुनें/, 'also asked in Hindi');
+  const ids = r[0].options.map((o) => o.id);
+  assert.deepEqual(ids.slice(0, 2), ['LANG_en', 'LANG_te'], 'a business with Telugu wording keeps Telugu near the top');
+  assert.equal(ids.length, 10); assert.equal(ids[9], 'LANGPAGE_1');
+  const p2 = await c.pick('LANGPAGE_1');
+  assert.equal(p2[0].options.length, 10); assert.equal(p2[0].options[9].id, 'LANGPAGE_2');
+  const p3 = await c.pick('LANGPAGE_2');
+  assert.equal(p3[0].options.length, 5, '23 languages in all');
+  assert.ok(p3[0].options.some((o) => o.id === 'LANG_sa'));
+  const r2 = await c.pick('LANG_te');
   assert.match(r2[0].text, /ఏ ప్రాంతంలో/);
   assert.equal(c.lead.language, 'te');
+});
+
+test('every new chat asks the language — also a returning customer; a greeting in a language goes straight in', async () => {
+  const back = newChat({ state: { stepId: null, unexpected: 0, done: false, updatedAt: Date.now() } });
+  back.lead.language = 'te'; // known from an earlier visit, not picked in this conversation
+  const r = await back.text('hi');
+  assert.match(r[0].text, /choose your language/);
+  const hi = newChat();
+  const r2 = await hi.text('नमस्ते');
+  assert.doesNotMatch(r2[0].text, /choose your language/);
+  assert.equal(hi.lead.language, 'hi');
+});
+
+test('"language" / "భాష" / "भाषा" shows the language list again at any time', async () => {
+  for (const word of ['language', 'Change language', 'భాష', 'भाषा']) {
+    const c = newChat({ language: 'en' });
+    await c.text('hi');
+    const r = await c.text(word);
+    assert.match(r[0].text, /choose your language/, word);
+  }
+});
+
+test('a business offering only English and Hindi asks with two buttons', async () => {
+  const c = newChat({ tenant: { ...TENANT, ai: { ...TENANT.ai, languages: ['en', 'hi'] } } });
+  const r = await c.text('hi');
+  assert.deepEqual(r[0].options.map((o) => o.id), ['LANG_en', 'LANG_hi']);
 });
 
 test('Telugu keyboard: straight into Telugu, full booking with Telugu pass, name and call line', async () => {
@@ -101,7 +136,7 @@ test('the AI never books by itself: a guessed slot is only offered as a ✅ butt
   ai.decide = async () => ({ action: 'select', optionId: slotId, reply: 'ok', itemIds: [] });
   const r = await c.text('तुड़े फोर पीम श्लाट बुक चाही');
   assert.equal(c.lead.status === 'CONVERTED', false, 'not booked');
-  assert.match(r[0].text, /works/);
+  assert.match(r[0].text, /works/, 'chose English in this chat: stays English');
   assert.equal(r[0].options[0].id, slotId);
 });
 
@@ -179,7 +214,7 @@ test('after booking: reschedule (team alert "Visit rescheduled") and cancel (con
   await c.choose('✅');
   assert.ok(c.sent.some((m) => m.who === 'admin' && /rescheduled/i.test(JSON.stringify(m.args))));
   const ask = await c.text('cancel my visit');
-  assert.match(ask[0].text, /cancel your site visit on Saturday/);
+  assert.match(ask[0].text, /cancel your site visit \(Saturday/);
   const done = await c.tap('BOOKING_CANCEL');
   assert.match(done[0].text, /is cancelled/);
   assert.equal(c.lead.bookedAt, null);

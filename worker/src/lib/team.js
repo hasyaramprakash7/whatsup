@@ -21,13 +21,18 @@ export function ensureTeamTables(env) {
       env.DB.prepare('CREATE INDEX IF NOT EXISTS team_members_tenant ON team_members (tenant_id)'),
       env.DB.prepare(`CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT, at TEXT NOT NULL)`),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS audit_log_tenant_at ON audit_log (tenant_id, at)'),
-    ]).catch((err) => { ready.delete(env.DB); throw err; }));
+    ]).then(async () => {
+      // Sharing leads (migrations/0013_lead_assignment.sql); added here too for databases made before it.
+      for (const col of ['available INTEGER NOT NULL DEFAULT 1', 'last_assigned_at TEXT']) {
+        await env.DB.prepare(`ALTER TABLE team_members ADD COLUMN ${col}`).run().catch(() => {}); // already there
+      }
+    }).catch((err) => { ready.delete(env.DB); throw err; }));
   }
   return ready.get(env.DB);
 }
 
 // ---------- members ----------
-const publicMember = (r) => r && ({ id: r.id, tenantId: r.tenant_id, name: r.name, role: r.role, twoStep: !!r.totp_on, createdAt: r.created_at, lastUsedAt: r.last_used_at, revokedAt: r.revoked_at });
+const publicMember = (r) => r && ({ id: r.id, tenantId: r.tenant_id, name: r.name, role: r.role, twoStep: !!r.totp_on, createdAt: r.created_at, lastUsedAt: r.last_used_at, revokedAt: r.revoked_at, available: r.available !== 0, lastAssignedAt: r.last_assigned_at || null });
 
 /** A new person's key (shown once). tenantId null = staff with admin access to every business. */
 export async function createMember(env, { tenantId, name, role, createdBy }) {
@@ -54,6 +59,11 @@ export async function memberByKey(env, key) {
     await env.DB.prepare('UPDATE team_members SET last_used_at = ? WHERE id = ?').bind(now(), r.id).run().catch(() => {});
   }
   return r;
+}
+/** Agent away / back: an away agent gets no new leads (their own leads stay theirs). */
+export async function setAvailable(env, id, available) {
+  await ensureTeamTables(env);
+  await env.DB.prepare('UPDATE team_members SET available = ? WHERE id = ?').bind(available ? 1 : 0, id).run();
 }
 export async function revokeMember(env, id) {
   await env.DB.prepare('UPDATE team_members SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').bind(now(), id).run();
@@ -155,7 +165,12 @@ export function describeAction(method, path) {
   const map = [
     [/^chats\/[^/]+\/([^/]+)\/messages$/, (m) => `Sent a message to ${phone(m[1])}`],
     [/^chats\/[^/]+\/([^/]+)$/, (m) => (method === 'DELETE' ? `Deleted the data of ${phone(m[1])}` : `Changed the bot / language for ${phone(m[1])}`)],
-    [/^tenants\/[^/]+\/translate$/, () => 'Generated Telugu wording'],
+    [/^tenants\/[^/]+\/translate$/, () => 'Generated wording in another language'],
+    [/^tenants\/[^/]+\/assignment$/, () => 'Changed how leads are shared'],
+    [/^leads\/[^/]+\/assign$/, () => 'Assigned leads'],
+    [/^leads\/[^/]+\/share-out$/, () => 'Shared out unassigned leads'],
+    [/^me\/available$/, () => 'Changed own availability'],
+    [/^team\/[^/]+\/[^/]+$/, () => (method === 'DELETE' ? 'Removed a team member' : 'Changed a team member (away / available)')],
     [/^tenants\/[^/]+\/rotate-key$/, () => 'Changed the business key'],
     [/^tenants\/[^/]+\/apply-template$/, () => 'Applied a flow template'],
     [/^tenants\/[^/]+$/, () => 'Changed settings (flow / profile / AI)'],
@@ -171,10 +186,14 @@ export function describeAction(method, path) {
   for (const [re, f] of map) { const m = p.match(re); if (m) return f(m); }
   return `${method} ${parts.slice(0, 2).join('/')}`;
 }
-/** Agents may use the inbox (reply, bot on/off, language, read) and their own sign-in; everything else is for owners. */
+/**
+ * Agents may use the inbox of their own leads (reply, bot on/off, language, read), their own sign-in and their own
+ * "available / away"; broadcasts, the team page, settings and assigning leads are for owners.
+ * (Which leads an agent sees is checked by every lead route: assign.canSee / onlyFor.)
+ */
 export function agentMayDo(method, path) {
-  if (method === 'GET') return !/^\/api\/team\//.test(path);
+  if (method === 'GET') return !/^\/api\/(team|campaigns|monitor)(\/|$)/.test(path) && !/^\/api\/tenants\/[^/]+\/(meta-status|templates)/.test(path);
   return /^\/api\/chats\/[^/]+\/[^/]+\/(messages|read)$/.test(path)
     || (method === 'PATCH' && /^\/api\/chats\/[^/]+\/[^/]+$/.test(path))
-    || /^\/api\/(ws-ticket|push)\//.test(path) || /^\/api\/me\//.test(path);
+    || /^\/api\/(ws-ticket|push)\//.test(path) || /^\/api\/me(\/|$)/.test(path);
 }

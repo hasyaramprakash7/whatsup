@@ -7,10 +7,11 @@ import { buildVisitSlots, parseSlotId, formatSlotLong, formatSlotShort, withinAi
 import { aiDecide } from './ai.js';
 import { upsertLead, recentTurns, takeAiReply, listCatalog, itemCaption, layoutOf } from './db.js';
 import { publish } from './chatlog.js';
-import { detailsShort, hasPin, areasOf, inArea, itemCaptionTe } from './itemfields.js';
+import { detailsShort, hasPin, areasOf, inArea, itemCaptionIn } from './itemfields.js';
 import { geocode, reverseGeocode, distanceKm, kmLabel, mapsLink } from './geo.js';
-import { detectLanguage, ui, DEFAULT_MESSAGES_TE, parseAmount, rupees, amountRange } from './lang.js';
+import { detectLanguage, ui, defaultMessage, parseAmount, rupees, amountRange, isLang, offeredLanguages, LANG_NAMES, LANG_BY_CODE, ensureFlowLanguage, asciiDigits } from './lang.js';
 import { recordEvent } from './monitor.js';
+import { autoAssign } from './assign.js';
 
 const RESEND_EVERY_MS = 10 * 60 * 1000;
 const MAX_UNEXPECTED = 2;             // re-ask this many times, then hand over to a person
@@ -35,7 +36,9 @@ export function isOptOut(message) {
 }
 
 /** "ok", "thanks", "👍" and similar: nothing to answer, so the bot doesn't keep replying to them. */
-const ACK_TEXTS = new Set(['సరే', 'సరేనండి', 'ఓకే', 'థాంక్స్', 'థ్యాంక్స్', 'ధన్యవాదాలు', 'sare', 'saree', 'ok andi', 'sare andi', 'thanks andi', 'ok', 'okay', 'okk', 'okkk', 'ok ok', 'k', 'kk', 'fine', 'cool', 'great', 'nice', 'sure', 'done', 'got it', 'noted', 'alright', 'hmm', 'hm', 'yes', 'yeah', 'yep', 'thanks', 'thank you', 'thankyou', 'thanx', 'thnx', 'thx', 'ty', 'tq', 'ok thanks', 'ok thank you', 'okay thanks', 'thanks a lot', 'welcome', 'bye', 'good', 'perfect', 'super']);
+const ACK_TEXTS = new Set(['సరే', 'సరేనండి', 'ఓకే', 'థాంక్స్', 'థ్యాంక్స్', 'ధన్యవాదాలు', 'sare', 'saree', 'ok andi', 'sare andi', 'thanks andi', 'ok', 'okay', 'okk', 'okkk', 'ok ok', 'k', 'kk', 'fine', 'cool', 'great', 'nice', 'sure', 'done', 'got it', 'noted', 'alright', 'hmm', 'hm', 'yes', 'yeah', 'yep', 'thanks', 'thank you', 'thankyou', 'thanx', 'thnx', 'thx', 'ty', 'tq', 'ok thanks', 'ok thank you', 'okay thanks', 'thanks a lot', 'welcome', 'bye', 'good', 'perfect', 'super',
+  // the same in other Indian languages
+  'ठीक है', 'ठीक', 'अच्छा', 'धन्यवाद', 'शुक्रिया', 'ओके', 'theek hai', 'thik hai', 'acha', 'accha', 'dhanyawad', 'dhanyavad', 'shukriya', 'ok ji', 'ঠিক আছে', 'ধন্যবাদ', 'আচ্ছা', 'சரி', 'நன்றி', 'seri', 'nandri', 'ಸರಿ', 'ಧನ್ಯವಾದ', 'ಧನ್ಯವಾದಗಳು', 'ശരി', 'നന്ദി', 'ઠીક છે', 'આભાર', 'ਠੀਕ ਹੈ', 'ਧੰਨਵਾਦ', 'ଠିକ ଅଛି', 'ଧନ୍ୟବାଦ', 'ٹھیک ہے', 'شکریہ', 'ठीक आहे', 'बरं']);
 export function isAck(message) {
   if (message?.type === 'reaction') return true;
   if (message?.type !== 'text') return false;
@@ -48,16 +51,18 @@ const REASK_AFTER_MS = 15 * 60 * 1000; // repeat a waiting question after an AI 
 // "Can I visit?", "book a slot", "schedule", "appointment" … in a finished chat → offer the visit times again.
 const BOOK_INTENT = /\b(book|booking|visit|site ?visit|schedule|slot|appointment|come and see|come to see|meet|demo|reserve|chudali|choodali|ravacha|ravocha|chudocha)\b|విజిట్|బుక్|షెడ్యూల్|అపాయింట్|చూడాలి|చూడొచ్చా|చూడవచ్చా|రావచ్చా|రావొచ్చా/i;
 // "Hi", "hello", "start"… → the guided steps (a fresh start after a booking or a long pause), not AI small talk.
-const GREETING = /^(h+i+|h+e+l+o+|hlo|helo|hai|hey+|hiya|namaste|namasthe|namaskar(am)?|vanakkam|good (morning|afternoon|evening|day)|start|restart|menu|hi there|hello there|hii there|hi andi|hello andi|నమస్తే|నమస్కారం|నమస్కారమండి|హాయ్|హాయ్ అండి|హలో|హలో అండి)[\s!.,?🙏👋😊]*$/iu;
+const GREETING = /^(h+i+|h+e+l+o+|hlo|helo|hai|hey+|hiya|namaste|namasthe|namaskar(am)?|vanakkam|good (morning|afternoon|evening|day)|start|restart|menu|hi there|hello there|hii there|hi andi|hello andi|నమస్తే|నమస్కారం|నమస్కారమండి|హాయ్|హాయ్ అండి|హలో|హలో అండి|नमस्ते|नमस्कार|प्रणाम|राम राम|हैलो|हेलो|வணக்கம்|ನಮಸ್ಕಾರ|ನಮಸ್ತೆ|നമസ്കാരം|নমস্কার|নমস্তে|নমস্কাৰ|નમસ્તે|ਸਤ ਸ੍ਰੀ ਅਕਾਲ|ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ|ନମସ୍କାର|السلام علیکم|آداب|sat sri akal|salaam|assalamualaikum|namaskara|ram ram|kem cho|hello ji|hi ji)[\s!.,?🙏👋😊]*$/iu;
 const RESTART_AFTER_MS = 30 * 60 * 1000;
+// Asking for the language list: "language", "change language", "भाषा", "భాష", "மொழி"…
+const LANGUAGE_WORDS = /^(language|languages|lang|change language|select language|choose language|bhasha|bhasa|basha|भाषा|भाषा बदलें|भाषा बदलो|భాష|భాష మార్చు|மொழி|ಭಾಷೆ|ഭാഷ|ভাষা|ભાષા|ਭਾਸ਼ਾ|ଭାଷା|زبان|🌐)[\s!.?]*$/iu;
 const isGreeting = (m) => m?.type === 'text' && GREETING.test((m.text?.body || '').trim());
 // The customer's own words carry a day or time (so a time the AI dug out of older messages is never acted on).
-const SAYS_TIME = /\d|o'?clock|\b(am|pm|today|tonight|tomorrow|morning|evening|afternoon|noon|monday|tuesday|wednesday|thursday|friday|saturday|sunday|repu|eeroju|ellundi|ganta\w*)\b|రేపు|ఈరోజు|ఇవాళ|ఎల్లుండి|గంట|ఉదయం|సాయంత్రం|మధ్యాహ్నం|వారం|ఒకటి|రెండు|మూడు|నాలుగు|ఐదు|ఆరు|ఏడు|ఎనిమిది|తొమ్మిది|పది|పదకొండు|పన్నెండు/i;
+const SAYS_TIME = /\d|o'?clock|\b(am|pm|today|tonight|tomorrow|morning|evening|afternoon|noon|monday|tuesday|wednesday|thursday|friday|saturday|sunday|repu|eeroju|ellundi|ganta\w*)\b|రేపు|ఈరోజు|ఇవాళ|ఎల్లుండి|గంట|ఉదయం|సాయంత్రం|మధ్యాహ్నం|వారం|ఒకటి|రెండు|మూడు|నాలుగు|ఐదు|ఆరు|ఏడు|ఎనిమిది|తొమ్మిది|పది|పదకొండు|పన్నెండు|\p{Nd}|आज|कल|परसों|बजे|सुबह|शाम|दोपहर|सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार|\b(aaj|kal|parso|baje|subah|shaam|dopahar)\b|இன்று|நாளை|மணி|காலை|மாலை|ಇಂದು|ನಾಳೆ|ಗಂಟೆ|ഇന്ന്|നാളെ|മണി|আজ|কাল|টায়|সকাল|বিকেল|આજે|કાલે|વાગ્યે|ਅੱਜ|ਕੱਲ੍ਹ|ਵਜੇ|ଆଜି|କାଲି|آج|کل|بجے/iu;
 // After a booking: cancel / reschedule.
-const CANCEL_INTENT = /\b(cancel|cancell?ation|not coming|can'?t come|cannot come|won'?t come)\b|రద్దు|క్యాన్సిల్|రాలేను|రావడం లేదు|రాను/i;
-const RESCHEDULE_INTENT = /\b(reschedule|re-schedule|postpone|prepone|another time|different time|other time|change (the |my )?(time|date|slot|visit|booking))\b|మార్చు|మార్చండి|వేరే సమయం|వేరే టైం|వేరే టైమ్/i;
+const CANCEL_INTENT = /\b(cancel|cancell?ation|not coming|can'?t come|cannot come|won'?t come)\b|రద్దు|క్యాన్సిల్|రాలేను|రావడం లేదు|రాను|रद्द|कैंसिल|कैन्सल|नहीं आ (पाऊंगा|पाऊँगा|सकता|सकती)|ரத்து|ರದ್ದು|റദ്ദാക്ക|বাতিল|રદ|ਰੱਦ|ରଦ୍ଦ|منسوخ/i;
+const RESCHEDULE_INTENT = /\b(reschedule|re-schedule|postpone|prepone|another time|different time|other time|change (the |my )?(time|date|slot|visit|booking))\b|మార్చు|మార్చండి|వేరే సమయం|వేరే టైం|వేరే టైమ్|दूसरा समय|समय बदल|टाइम बदल|time badal|வேறு நேரம்|ಬೇರೆ ಸಮಯ|മറ്റൊരു സമയം|অন্য সময়|બીજો સમય|ਹੋਰ ਸਮਾਂ/i;
 // Asking for a human: only then does the bot pause for the team.
-const WANTS_PERSON = /\b(call me|call|calling|callback|call back|person|human|agent|executive|manager|someone|somebody|talk to|speak to|speak with|representative|customer care|phone me|ring me)\b|కాల్|మనిషి|మాట్లాడాలి|మాట్లాడతాను|మాట్లాడండి|ఫోన్ చేయండి|ఫోన్ చెయ్యండి/i;
+const WANTS_PERSON = /\b(call me|call|calling|callback|call back|person|human|agent|executive|manager|someone|somebody|talk to|speak to|speak with|representative|customer care|phone me|ring me)\b|కాల్|మనిషి|మాట్లాడాలి|మాట్లాడతాను|మాట్లాడండి|ఫోన్ చేయండి|ఫోన్ చెయ్యండి|कॉल|फ़ोन कीजिए|फोन कीजिए|फोन करो|बात करनी|बात करना|किसी से बात|அழைக்க|பேச வேண்டும்|கால் பண்ணுங்க|ಕರೆ ಮಾಡಿ|ಮಾತನಾಡಬೇಕು|വിളിക്കൂ|സംസാരിക്കണം|ফোন করুন|কথা বলতে|ફોન કરો|વાત કરવી|ਫ਼ੋਨ ਕਰੋ|ਗੱਲ ਕਰਨੀ|ଫୋନ କରନ୍ତୁ|کال کریں|بات کرنی/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 /** "my name is ravi kumar" / "నా పేరు రవి" / "naa peru Ravi" → "Ravi Kumar" / "రవి" / "Ravi". */
 export function cleanName(text) {
@@ -101,22 +106,24 @@ export class Conversation {
   }
   // Anything still empty shows as "—" instead of a raw {placeholder}.
   t(text, extra) { return fill(text, this.vars(extra)).replace(/\{(\w+)\}/g, '—'); }
-  /** A standard message in the customer's language (the business's own Telugu, else the standard Telugu one). */
+  /** Not English: the customer's language needs translated texts. */
+  get local() { return !!this.lang && this.lang !== 'en'; }
+  /** A standard message in the customer's language (the business's own wording, else the checked standard one). */
   msg(key) {
-    if (this.lang === 'te') {
-      const own = this.flow.i18n?.te?.[`m.${key}`];
-      const standard = this.messages[key] === DEFAULT_MESSAGES[key] ? DEFAULT_MESSAGES_TE[key] : null;
+    if (this.local) {
+      const own = this.flow.i18n?.[this.lang]?.[`m.${key}`];
+      const standard = this.messages[key] === DEFAULT_MESSAGES[key] ? defaultMessage(this.lang, key) : null;
       if (own || standard) return this.t(own || standard);
     }
     return this.t(this.messages[key]);
   }
   /** The bot's fixed texts in the customer's language. */
   get U() { return ui(this.lang); }
-  /** The business's Telugu for one flow text (key from lang.flowStrings), else the English. */
-  tr(key, english) { return (this.lang === 'te' && this.flow.i18n?.te?.[key]) || english; }
+  /** The business's wording in the customer's language for one flow text (key from lang.flowStrings), else the English. */
+  tr(key, english) { return (this.local && this.flow.i18n?.[this.lang]?.[key]) || english; }
   /** A step with its texts in the customer's language (a step with its own one-off text keeps that text). */
   L(step) {
-    if (this.lang !== 'te' || !step) return step;
+    if (!this.local || !step) return step;
     const k = (f) => this.tr(`s.${step.id}.${f}`, step[f]);
     const out = { ...step, text: step._custom ? step.text : k('text') };
     if (step.type === 'choice') {
@@ -128,16 +135,42 @@ export class Conversation {
   /** Remembers the customer's language on their lead (a clear signal or their own choice). */
   async setLang(lang, { chosen = false } = {}) {
     if (chosen) this.state.langLocked = true;
-    if (!lang || lang === this.lang) return;
+    if (!lang || !isLang(lang) || lang === this.lang) return;
     this.lang = lang;
     await this.saveLead({ set: { language: lang } });
+    await this.flowInLanguage();
+  }
+  /** The business's own flow texts in the customer's language (translated once per language, then stored). */
+  async flowInLanguage() {
+    if (!this.local) return;
+    try { await ensureFlowLanguage(this.env, this.tenant, this.lang); } catch (err) { console.warn('[Flow] translation failed:', err.message); }
+    this.flow = this.tenant.flow || this.flow;
+    this.flow.steps = this.flow.steps || [];
   }
   /** A fresh start that keeps the customer's language choice. */
   restart() { this.state = { ...freshState(), langLocked: !!this.state.langLocked }; }
-  /** "Please choose your language" with English / తెలుగు buttons (only when we can't tell). */
-  async askLanguage() {
+  /**
+   * "Please choose your language": the business's languages as a WhatsApp list (only when we can't tell).
+   * A list shows at most 10 rows, so 9 languages per page and "More languages" for the next page.
+   */
+  async askLanguage(page = 0) {
     this.state.awaitingLang = true;
-    return this.bot.buttons(this.phone, ui('en').chooseLanguage, [{ id: 'LANG_en', title: 'English' }, { id: 'LANG_te', title: 'తెలుగు' }]);
+    const all = offeredLanguages(this.tenant);
+    if (all.length <= 3) {
+      return this.bot.buttons(this.phone, this.languageQuestion(all), all.map((c) => ({ id: `LANG_${c}`, title: LANG_NAMES[c] })));
+    }
+    const per = 9; const pages = Math.ceil(all.length / per);
+    const p = Math.min(Math.max(page, 0), pages - 1);
+    const rows = all.slice(p * per, p * per + per).map((c) => ({ id: `LANG_${c}`, title: LANG_NAMES[c], description: c === 'en' ? undefined : LANG_BY_CODE[c].name }));
+    const more = all.length - (p + 1) * per;
+    if (more > 0) rows.push({ id: `LANGPAGE_${p + 1}`, title: `➡️ ${ui('en').moreLanguages}`, description: `${ui('en').moreLanguagesHint} (${more})` });
+    else if (all.length === 10 && rows.length < 10) rows.push(...all.slice(9).map((c) => ({ id: `LANG_${c}`, title: LANG_NAMES[c] })));
+    return this.bot.list(this.phone, { body: this.languageQuestion(all), button: 'Language / भाषा', sections: [{ title: 'Languages', rows: rows.slice(0, 10) }] });
+  }
+  /** The question in English, Hindi and the business's first other language (customers may read only one of them). */
+  languageQuestion(all) {
+    const extra = [...new Set(['hi', ...all.filter((c) => c !== 'en' && c !== 'hi').slice(0, 1)])].filter((c) => all.includes(c) || c === 'hi');
+    return [ui('en').chooseLanguage, ...extra.map((c) => ui(c).chooseLanguage)].join('\n');
   }
   /** After the language is known: carry on with the waiting question, or start the guided steps. */
   async continueInLanguage() {
@@ -154,8 +187,14 @@ export class Conversation {
 
   async saveLead(opts) {
     this.lead = await upsertLead(this.env, this.tenant._id, this.phone, opts);
+    // Sharing by rules: an answer (area, budget…) or the language may now point to the right agent.
+    if (!this.lead?.assignedTo && this.tenant.team?.mode === 'rules') this.lead = await this.assignNow('update');
     await publish(this.env, this.tenant._id, 'lead:update', { lead: this.lead });
     return this.lead;
+  }
+  /** Gives this lead to an agent by the business's sharing settings (never throws; the lead as it is otherwise). */
+  async assignNow(stage) {
+    try { return await autoAssign(this.env, this.tenant, this.lead, stage); } catch (err) { console.warn('[Assign]', err.message); return this.lead; }
   }
   /** Moves the lead forward (never backwards) through NEW → … → CONVERTED. */
   async raiseStatus(status) {
@@ -214,7 +253,7 @@ export class Conversation {
 
   /** One product as one message: its photo with the caption (and an optional lead-in text above it). */
   async sendItem(it, lead = '', client = this.bot) {
-    const caption = `${lead ? `${lead}\n\n` : ''}${this.lang === 'te' ? itemCaptionTe(it, itemCaption) : itemCaption(it)}`.slice(0, 1024);
+    const caption = `${lead ? `${lead}\n\n` : ''}${itemCaptionIn(it, this.lang, itemCaption)}`.slice(0, 1024);
     try {
       if (it.imageUrl) await client.image(this.phone, it.imageUrl, caption);
       else await client.text(this.phone, caption);
@@ -260,20 +299,24 @@ export class Conversation {
       return freshState();
     }
 
-    // Language: the customer's choice (buttons, or typing "Telugu"/"English"), or a clear signal in what they wrote
-    // (Telugu letters, Tenglish words, an English sentence). "hi", "ok", numbers and button taps keep the current one.
-    if (iid === 'LANG_en' || iid === 'LANG_te') { await this.setLang(iid.slice(5), { chosen: true }); return this.continueInLanguage(); }
+    // Language: the customer's choice (the language list, or typing "Tamil" / "हिंदी"), or a clear signal in what they
+    // wrote (its script, Hinglish / Tenglish words, an English sentence). "hi", "ok", numbers and taps keep the current one.
+    if (iid?.startsWith('LANGPAGE_')) { await this.askLanguage(Number(iid.slice(9)) || 0); return this.touch(); }
+    if (iid?.startsWith('LANG_') && isLang(iid.slice(5))) { await this.setLang(iid.slice(5), { chosen: true }); return this.continueInLanguage(); }
+    // "language", "change language", "भाषा", "భాష"…: the language list again, at any time.
+    if (message.type === 'text' && LANGUAGE_WORDS.test(textOf(message).trim())) { this.state.langLocked = false; await this.askLanguage(); return this.touch(); }
+    await this.flowInLanguage(); // the flow's texts in this customer's language (only translates what is missing)
     // A name ("Sunil garu") says nothing about the language they want — don't switch on it.
     const waitingStep = this.state.stepId && stepById(this.flow, this.state.stepId);
-    const said = message.type === 'text' && waitingStep?.input !== 'name' ? detectLanguage(textOf(message)) : null;
+    const said = message.type === 'text' && waitingStep?.input !== 'name' ? detectLanguage(textOf(message), { current: this.lang, offered: offeredLanguages(this.tenant) }) : null;
     if (said?.explicit) { await this.setLang(said.lang, { chosen: true }); return this.continueInLanguage(); }
     if (said && !this.state.langLocked) {
       // Not chosen yet: follow what they write (Telugu letters, Tenglish, an English sentence).
       await this.setLang(said.lang);
       if (this.state.awaitingLang) return this.continueInLanguage();
     } else if (this.state.awaitingLang && !isGreeting(message)) {
-      // Didn't pick a language and nothing tells us: carry on in English rather than asking again (each message costs).
-      await this.setLang('en');
+      // Didn't pick a language and nothing tells us: carry on in the language we knew (else English) rather than asking again.
+      await this.setLang(this.lang || 'en');
       return this.continueInLanguage();
     }
 
@@ -348,7 +391,9 @@ export class Conversation {
         const current = this.state.stepId && stepById(this.flow, this.state.stepId);
         if (current && !this.state.done && !idle) { await this.ask(current); return this.touch(); } // carry on where they were
         this.restart();
-        if (!this.lang) { await this.askLanguage(); return this.touch(); } // first time and we can't tell: ask once
+        // Every new conversation asks the language, unless they picked one in this conversation or wrote in one
+        // ("नमस्ते", "வணக்கம்" go straight into that language).
+        if (!this.state.langLocked && !said) { await this.askLanguage(); return this.touch(); }
         await this.raiseStatus('ENGAGED');
         await this.advance(null);
         return this.touch();
@@ -590,7 +635,7 @@ export class Conversation {
     const extra = { address: this.siteAddress(chosen) };
     await this.saveLead({ mergeData: { booking_note: this.state.rescheduling ? 'Rescheduled' : '' } });
     const visit = this.visitStep();
-    if (this.lang === 'te' && visit?.field && this.lead?.bookedAt) extra[visit.field] = formatSlotLong(new Date(this.lead.bookedAt), 'te');
+    if (this.local && visit?.field && this.lead?.bookedAt) extra[visit.field] = formatSlotLong(new Date(this.lead.bookedAt), this.lang);
     await this.bot.text(this.phone, this.t(this.L(step).text, extra));
     await this.raiseStatus('CONVERTED');
     this.state.stepId = null;
@@ -846,7 +891,8 @@ export class Conversation {
     const visit = this.visitStep();
     this.state.campaignItem = null;
     if (!it || !visit) return false;
-    if (!this.lang) await this.setLang(this.state.campaignLang === 'te' ? 'te' : 'en');
+    // The campaign's template language ("hi", "pa_IN", "en_US") says which language they were written to.
+    if (!this.lang) { const l = String(this.state.campaignLang || 'en').split('_')[0]; await this.setLang(isLang(l) ? l : 'en'); }
     await this.raiseStatus('ENGAGED');
     await this.rememberItem(it);
     await this.sendItem(it);
@@ -955,7 +1001,9 @@ export class Conversation {
 
   /** WhatsApp alert to the business's team number; result recorded on the lead. */
   async alertTeam({ kind, headline, details, text }) {
-    if (kind) await publish(this.env, this.tenant._id, 'alert', { kind, headline, details, phone: this.phone, name: this.lead?.name || '' });
+    // Done or handed over and still nobody's: share it out now (rules that matched nothing use the fallback).
+    if (!this.lead?.assignedTo) { const before = this.lead; this.lead = await this.assignNow('final'); if (this.lead !== before && this.lead?.assignedTo) await publish(this.env, this.tenant._id, 'lead:update', { lead: this.lead }); }
+    if (kind) await publish(this.env, this.tenant._id, 'alert', { kind, headline, details, phone: this.phone, name: this.lead?.name || '', assignedTo: this.lead?.assignedTo || null });
     const tpl = this.tenant.templates || {};
     const to = this.tenant.adminNotificationPhone;
     let messageId = null; let error = null;

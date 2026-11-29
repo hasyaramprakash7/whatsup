@@ -92,7 +92,7 @@ export class ConversationDO extends DurableObject {
       const saved = await saveInboundMedia(this.env, { tenantId, accessToken: await tenantAccessToken(this.env, tenant), message, voiceLanguage: tenant.ai?.voiceLanguage || 'te', customerLanguage: known?.language || null, expect, context: `${tenant.profile?.displayName || tenant.businessName} (${String(tenant.industry || 'business').replace(/_/g, ' ')})` });
       if (saved) msg = { ...message, _media: saved };
     }
-    const lead = exists ? await getLead(this.env, tenantId, from) : (await recordInbound(this.env, tenantId, from, msg, profileName)).lead;
+    const lead = exists ? await getLead(this.env, tenantId, from) : (await recordInbound(this.env, tenantId, from, msg, profileName, tenant)).lead;
     if (!lead) throw new Error('Could not record the inbound message');
     return { tenant, lead, from, message: msg };
   }

@@ -9,10 +9,12 @@ import {
 import { sha256Hex, safeEqual, verifyMetaSignature, generateApiKey, encryptToken, TENANT_KEY_PREFIX, signWsTicket, verifyWsTicket } from './lib/crypto.js';
 import { normalizePhone, isValidPhone, parseCsv, pickPhone, pickName, nowIso } from './lib/text.js';
 import { validateFlow, validateProfile, validateAi, flowFields } from './lib/flow.js';
-import { translateFlow, translateCatalogs } from './lib/lang.js';
+import { translateFlow, translateCatalogs, isLang, LANGS } from './lib/lang.js';
+import { LANGUAGES } from './lib/i18n/languages.js';
+import { assignSettings, validateAssign, setAssignee, shareUnassigned, releaseMember, workload, canSee, onlyFor } from './lib/assign.js';
 import { recordEvent, findProblems, runMonitor, dailySummary } from './lib/monitor.js';
 import { forgetCustomer, applyRetention } from './lib/privacy.js';
-import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth,
+import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth, setAvailable,
   startTwoStep, confirmTwoStep, checkTwoStep, disableTwoStep, signSession, verifySession, audit, recentActivity, describeAction, agentMayDo } from './lib/team.js';
 import { TEMPLATES, flowFromTemplate, getTemplate, personalizeFlow } from './lib/templates.js';
 import { WhatsAppClient } from './lib/whatsapp.js';
@@ -255,11 +257,15 @@ async function applyStatus(env, tenant, s) {
 app.get('/ws', async (c) => {
   if (c.req.header('Upgrade') !== 'websocket') return c.text('Expected a WebSocket', 426);
   const tenantId = c.req.query('tenant');
-  if (!isId(tenantId) || !(await verifyWsTicket(c.env, c.req.query('ticket'), tenantId))) return c.text('Unauthorized', 401);
-  return c.env.HUB.get(c.env.HUB.idFromName(tenantId)).fetch(c.req.raw);
+  const ticket = isId(tenantId) ? await verifyWsTicket(c.env, c.req.query('ticket'), tenantId) : false;
+  if (!ticket) return c.text('Unauthorized', 401);
+  // An agent's ticket names them: the hub then sends that dashboard only their own leads.
+  const headers = new Headers(c.req.raw.headers); headers.delete('X-Agent-Member');
+  if (ticket.member) headers.set('X-Agent-Member', ticket.member);
+  return c.env.HUB.get(c.env.HUB.idFromName(tenantId)).fetch(new Request(c.req.raw, { headers }));
 });
 /** One-minute pass for the live-updates connection, so the API key never appears in a URL or log. */
-app.post('/api/ws-ticket/:tid', tenantAccess(), async (c) => c.json({ success: true, ticket: await signWsTicket(c.env, c.req.param('tid')) }));
+app.post('/api/ws-ticket/:tid', tenantAccess(), async (c) => c.json({ success: true, ticket: await signWsTicket(c.env, c.req.param('tid'), 60, onlyFor(c.get('auth'))) }));
 
 // ---------------- businesses (tenants) ----------------
 const templateSummaries = () => TEMPLATES.map(({ key, name, description, icon }) => ({ key, name, description, icon, itemFields: ITEM_FIELDS[key] || ITEM_FIELDS.general }));
@@ -283,7 +289,7 @@ app.post('/api/push/subscribe', async (c) => {
   const b = await c.req.json().catch(() => ({}));
   if (!validSub(b.subscription)) return fail(c, 400, 'Invalid subscription.');
   const prefs = cleanPrefs(b.prefs);
-  await saveSubscription(c.env, { scope: pushScope(c.get('auth')), endpoint: b.subscription.endpoint, p256dh: b.subscription.keys.p256dh, auth: b.subscription.keys.auth, prefs, userAgent: c.req.header('user-agent') });
+  await saveSubscription(c.env, { scope: pushScope(c.get('auth')), endpoint: b.subscription.endpoint, p256dh: b.subscription.keys.p256dh, auth: b.subscription.keys.auth, prefs, userAgent: c.req.header('user-agent'), memberId: onlyFor(c.get('auth')) });
   return c.json({ success: true, prefs });
 });
 
@@ -365,17 +371,37 @@ const TEMPLATE_NAME_RE = /^[a-z0-9_]{1,512}$/;
 const ALERT_NAMES_RE = /^[a-z0-9_]{1,100}(,[a-z0-9_]{1,100}){0,3}$/; // team alert: up to 4 names, tried in order
 const LANGUAGE_RE = /^[a-z]{2,3}(_[A-Z]{2})?$/;
 
-/** Telugu for the flow's texts (free Workers AI). Body: { flow } (the builder's draft) — returns { te, skipped } to review, not saved. */
+/** Every language customers can use (for the dashboard's language lists). */
+app.get('/api/languages', (c) => c.json({ success: true, data: LANGUAGES.map(({ code, name, native }) => ({ code, name, native })) }));
+
+/**
+ * The flow's texts in another language (Cloudflare's IndicTrans2 translation model, free).
+ * Body: { flow (the builder's draft), lang: "hi" | "ta" | …, onlyMissing } — returns { lang, texts, skipped } to review, not saved.
+ */
 app.post('/api/tenants/:tid/translate', tenantAccess(), async (c) => {
   const b = await c.req.json().catch(() => ({}));
+  const lang = b.lang || 'te';
+  if (!isLang(lang) || lang === 'en') return fail(c, 400, 'Choose a language to translate into.');
   const current = await getTenant(c.env, c.req.param('tid'));
   if (!current) return fail(c, 404, 'Not found');
   const { value, errors } = validateFlow(b.flow || current.flow);
   if (!value) return fail(c, 400, errors.join(' '));
   if (!c.env.AI) return fail(c, 503, 'The AI is not available.');
-  const keep = b.onlyMissing ? (value.i18n?.te || {}) : null;
-  const { te, skipped } = await translateFlow(c.env, value, { onlyMissing: keep });
-  return c.json({ success: true, te: { ...(keep || {}), ...te }, skipped });
+  const keep = b.onlyMissing ? (value.i18n?.[lang] || {}) : null;
+  const { texts, skipped } = await translateFlow(c.env, value, { lang, onlyMissing: keep });
+  const all = { ...(keep || {}), ...texts };
+  return c.json({ success: true, lang, texts: all, skipped, ...(lang === 'te' ? { te: all } : {}) });
+});
+
+/** How new leads are shared between the team: { mode: off|turn|least|rules, rules: [...], fallback }. */
+app.put('/api/tenants/:tid/assignment', tenantAccess(), async (c) => {
+  const tid = c.req.param('tid');
+  const agents = (await listMembers(c.env, tid)).filter((m) => !m.revokedAt && m.role === 'agent').map((m) => m.id);
+  const { value, errors } = validateAssign(await c.req.json().catch(() => ({})), agents);
+  if (errors.length) return fail(c, 400, errors[0], { errors });
+  if (value.mode !== 'off' && !agents.length) return fail(c, 400, 'Add at least one agent on this page first.');
+  const t = await updateTenant(c.env, tid, { team: value });
+  return c.json({ success: true, data: assignSettings(t) });
 });
 
 app.patch('/api/tenants/:tid', tenantAccess(), async (c) => {
@@ -669,15 +695,51 @@ app.post('/api/catalog/:tid/reorder', tenantAccess(), async (c) => {
 });
 
 // ---------------- leads & broadcast ----------------
+/** The owner's "assigned to" filter: a member id, "none" (nobody yet) or "" (all). */
+const assignedFilter = (v) => (v === 'none' || isId(v) ? v : '');
+
 app.get('/api/leads/:tid', tenantAccess(), async (c) => {
   const q = c.req.query();
   const res = await listLeads(c.env, c.req.param('tid'), {
     page: Math.max(parseInt(q.page, 10) || 1, 1), limit: Math.min(Math.max(parseInt(q.limit, 10) || 50, 1), 500), status: q.status || '', search: (q.search || '').trim(),
+    only: onlyFor(c.get('auth')), assigned: assignedFilter(q.assigned), language: isLang(q.language) || q.language === 'unknown' ? q.language : '',
   });
   return c.json({ success: true, count: res.data.length, ...res });
 });
 
-app.get('/api/leads/:tid/stats', tenantAccess(), async (c) => c.json({ success: true, data: await leadStats(c.env, c.req.param('tid')) }));
+app.get('/api/leads/:tid/stats', tenantAccess(), async (c) => c.json({ success: true, data: await leadStats(c.env, c.req.param('tid'), { only: onlyFor(c.get('auth')) }) }));
+
+/** Owner: give leads to a team member ({ phones: [...], memberId }), or back to nobody (memberId null). */
+app.post('/api/leads/:tid/assign', tenantAccess(), async (c) => {
+  const tid = c.req.param('tid');
+  const b = await c.req.json().catch(() => ({}));
+  const phones = [...new Set((Array.isArray(b.phones) ? b.phones : []).map(String).filter((p) => /^\d{6,15}$/.test(p)))].slice(0, 1000);
+  if (!phones.length) return fail(c, 400, 'Choose at least one lead.');
+  let member = null;
+  if (b.memberId) {
+    member = await getMember(c.env, String(b.memberId));
+    if (!member || member.tenant_id !== tid || member.revoked_at) return fail(c, 400, 'That team member is not part of this business.');
+  }
+  let done = 0;
+  for (const phone of phones) {
+    const lead = await setAssignee(c.env, tid, phone, member?.id || null);
+    if (!lead) continue;
+    done++;
+    await publish(c.env, tid, 'lead:update', { lead });
+  }
+  await audit(c.env, c.get('auth'), member ? `Gave ${done} lead(s) to ${member.name}` : `Took ${done} lead(s) back (not assigned)`, '', tid);
+  return c.json({ success: true, assigned: done, memberId: member?.id || null });
+});
+
+/** Owner: share every open lead nobody has yet between the available agents ({ how: turn | least }). */
+app.post('/api/leads/:tid/share-out', tenantAccess(), async (c) => {
+  const tenant = await getTenant(c.env, c.req.param('tid'));
+  if (!tenant) return fail(c, 404, 'Not found');
+  const { how } = await c.req.json().catch(() => ({}));
+  const n = await shareUnassigned(c.env, tenant, how === 'least' ? 'least' : 'turn');
+  if (n) await publish(c.env, tenant._id, 'leads:assigned', { count: n });
+  return c.json({ success: true, assigned: n, message: n ? `${n} lead(s) shared out.` : 'Nothing to share: no open leads without a person, or no available agent.' });
+});
 
 
 /** A CSV row's columns (up to 30, 300 characters each) for the template's blanks. */
@@ -852,6 +914,14 @@ app.post('/api/campaigns/:tid', tenantAccess(), async (c) => {
   if (shape.unsupported) return fail(c, 400, `This template has ${shape.unsupported}, which can't be sent from here yet. Choose another one.`);
   const params = cleanParams(spec.params, shape);
   if (params.error) return fail(c, 400, params.error);
+  // Other approved languages of the same template (same blanks), so each customer can get their own language.
+  const ownLanguage = spec.ownLanguage === true || spec.telugu === true;
+  const versions = {};
+  for (const t of templates) {
+    if (t.name !== shape.name || t.unsupported) continue;
+    const code = String(t.language).split('_')[0].toLowerCase();
+    if (isLang(code) && !versions[code]) versions[code] = t.language;
+  }
   const item = spec.itemId ? await getItem(c.env, tid, String(spec.itemId)) : null;
   if (spec.itemId && !item) return fail(c, 400, 'That project / product no longer exists.');
   if (params.value.some((p) => ['project', 'price'].includes(p.src)) && !item) return fail(c, 400, 'Choose the project for the {{project}} blanks.');
@@ -889,7 +959,8 @@ app.post('/api/campaigns/:tid', tenantAccess(), async (c) => {
   const cid = await createCampaign(c.env, tid, {
     name: String(spec.name || '').trim().slice(0, 80) || `${item?.name || shape.name} · ${new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}`,
     templateName: shape.name, templateLang: shape.language, category: shape.category, params: params.value,
-    header: { named: shape.named, image }, itemId: item?._id || null, telugu: spec.telugu === true,
+    // "Each customer in their own language": the approved versions of this template, by language ({ hi: "hi", pa: "pa_IN" }).
+    header: { named: shape.named, image, ...(ownLanguage ? { versions } : {}) }, itemId: item?._id || null, telugu: ownLanguage,
     startAt: startAt.toISOString(), costEach: costEach(settings, shape.category), createdBy: c.get('auth')?.memberId || c.get('auth')?.role || null,
   }, toSend);
   await c.env.HUB.get(c.env.HUB.idFromName(tid)).kick(tid);
@@ -902,14 +973,20 @@ app.post('/api/campaigns/:tid', tenantAccess(), async (c) => {
 
 // ---------------- inbox ----------------
 const phoneOk = (c, next) => (/^\d{6,15}$/.test(c.req.param('phone')) ? next() : fail(c, 400, 'Invalid phone'));
+/** An agent only reaches the chats of their own leads (anything else looks like it does not exist). */
+const mineOnly = async (c, next) => {
+  if (!onlyFor(c.get('auth'))) return next();
+  const lead = await getLead(c.env, c.req.param('tid'), c.req.param('phone'));
+  return lead && canSee(c.get('auth'), lead) ? next() : fail(c, 404, 'Chat not found');
+};
 
 app.get('/api/chats/:tid', tenantAccess(), async (c) => {
   const q = c.req.query();
-  const res = await listChats(c.env, c.req.param('tid'), { limit: Math.min(Math.max(parseInt(q.limit, 10) || 30, 1), 100), search: (q.search || '').trim(), unread: q.unread === 'true', before: q.before || null });
+  const res = await listChats(c.env, c.req.param('tid'), { limit: Math.min(Math.max(parseInt(q.limit, 10) || 30, 1), 100), search: (q.search || '').trim(), unread: q.unread === 'true', before: q.before || null, only: onlyFor(c.get('auth')), assigned: assignedFilter(q.assigned) });
   return c.json({ success: true, ...res });
 });
 
-app.get('/api/chats/:tid/:phone/messages', tenantAccess(), phoneOk, async (c) => {
+app.get('/api/chats/:tid/:phone/messages', tenantAccess(), phoneOk, mineOnly, async (c) => {
   const { tid, phone } = c.req.param();
   const lead = await getLead(c.env, tid, phone);
   if (!lead) return fail(c, 404, 'Chat not found');
@@ -917,7 +994,7 @@ app.get('/api/chats/:tid/:phone/messages', tenantAccess(), phoneOk, async (c) =>
   return c.json({ success: true, lead, ...res });
 });
 
-app.post('/api/chats/:tid/:phone/messages', tenantAccess(), phoneOk, async (c) => {
+app.post('/api/chats/:tid/:phone/messages', tenantAccess(), phoneOk, mineOnly, async (c) => {
   const { tid, phone } = c.req.param();
   const body = await c.req.json().catch(() => ({}));
   const text = String(body.text || '').trim();
@@ -942,7 +1019,7 @@ app.post('/api/chats/:tid/:phone/messages', tenantAccess(), phoneOk, async (c) =
   return c.json({ success: true, data: recorded?.message || null, lead: updated }, 201);
 });
 
-app.post('/api/chats/:tid/:phone/read', tenantAccess(), phoneOk, async (c) => {
+app.post('/api/chats/:tid/:phone/read', tenantAccess(), phoneOk, mineOnly, async (c) => {
   const { tid, phone } = c.req.param();
   const [lead] = await updateLeads(c.env, tid, 'phone = ?', [phone], { unreadCount: 0 });
   if (!lead) return fail(c, 404, 'Chat not found');
@@ -950,16 +1027,16 @@ app.post('/api/chats/:tid/:phone/read', tenantAccess(), phoneOk, async (c) => {
   return c.json({ success: true, lead });
 });
 
-app.patch('/api/chats/:tid/:phone', tenantAccess(), phoneOk, async (c) => {
+app.patch('/api/chats/:tid/:phone', tenantAccess(), phoneOk, mineOnly, async (c) => {
   const { tid, phone } = c.req.param();
   const body = await c.req.json().catch(() => ({}));
   const patch = {};
   if (typeof body.botPaused === 'boolean') patch.botPaused = body.botPaused;
   if (body.language !== undefined) {
-    if (body.language !== null && !['en', 'te'].includes(body.language)) return fail(c, 400, 'language must be "en", "te" or null.');
+    if (body.language !== null && !isLang(body.language)) return fail(c, 400, `language must be one of ${LANGS.join(', ')} or null.`);
     patch.language = body.language;
   }
-  if (!Object.keys(patch).length) return fail(c, 400, 'Send { "botPaused": true | false } and/or { "language": "en" | "te" | null }.');
+  if (!Object.keys(patch).length) return fail(c, 400, 'Send { "botPaused": true | false } and/or { "language": "hi" | "ta" | … | null }.');
   const [lead] = await updateLeads(c.env, tid, 'phone = ?', [phone], patch);
   if (!lead) return fail(c, 404, 'Chat not found');
   await publish(c.env, tid, 'lead:update', { lead });
@@ -980,7 +1057,31 @@ const scopeTenant = (c) => (c.req.param('scope') === 'admin' ? null : c.req.para
 app.get('/api/team/:scope', teamScope, async (c) => {
   const tid = scopeTenant(c);
   const t = tid ? await getTenant(c.env, tid) : null;
-  return c.json({ success: true, members: await listMembers(c.env, tid), activity: await recentActivity(c.env, tid), sharedKeyOn: tid ? !String(t?.apiKeyHash || '').startsWith('off:') : true, me: c.get('auth') });
+  return c.json({ success: true, members: await listMembers(c.env, tid), activity: await recentActivity(c.env, tid), sharedKeyOn: tid ? !String(t?.apiKeyHash || '').startsWith('off:') : true, me: c.get('auth'),
+    // sharing the work: how new leads are given out, and how many leads each person has
+    assignment: tid ? assignSettings(t) : null, workload: tid ? await workload(c.env, tid) : {} });
+});
+/** Owner: an agent away (gets no new leads) or back ({ available }). */
+app.patch('/api/team/:scope/:id', teamScope, async (c) => {
+  const m = await getMember(c.env, c.req.param('id'));
+  if (!m || (m.tenant_id || null) !== scopeTenant(c) || m.revoked_at) return fail(c, 404, 'Not found');
+  const { available } = await c.req.json().catch(() => ({}));
+  if (typeof available !== 'boolean') return fail(c, 400, 'Send { "available": true | false }.');
+  await setAvailable(c.env, m.id, available);
+  return c.json({ success: true });
+});
+/** Yourself away / back (agents use this from their own dashboard). */
+app.post('/api/me/available', async (c) => {
+  const id = c.get('auth').memberId;
+  if (!id) return fail(c, 400, 'Sign in with your personal key first.');
+  const { available } = await c.req.json().catch(() => ({}));
+  if (typeof available !== 'boolean') return fail(c, 400, 'Send { "available": true | false }.');
+  await setAvailable(c.env, id, available);
+  return c.json({ success: true, available });
+});
+app.get('/api/me', async (c) => {
+  const m = c.get('auth').memberId ? await getMember(c.env, c.get('auth').memberId) : null;
+  return c.json({ success: true, auth: c.get('auth'), available: m ? m.available !== 0 : null });
 });
 app.post('/api/team/:scope', teamScope, async (c) => {
   const b = await c.req.json().catch(() => ({}));
@@ -994,7 +1095,11 @@ app.delete('/api/team/:scope/:id', teamScope, async (c) => {
   if (!m || (m.tenant_id || null) !== scopeTenant(c)) return fail(c, 404, 'Not found');
   if (m.id === c.get('auth').memberId) return fail(c, 400, "You can't remove yourself.");
   await revokeMember(c.env, m.id);
-  return c.json({ success: true });
+  // Their leads are never left with nobody: back to the owners, then shared out to the other agents if sharing is on.
+  const tenant = m.tenant_id ? await getTenant(c.env, m.tenant_id) : null;
+  const moved = tenant ? await releaseMember(c.env, tenant, m.id) : { released: 0, shared: 0 };
+  if (moved.released) await publish(c.env, tenant._id, 'leads:assigned', { count: moved.released });
+  return c.json({ success: true, ...moved });
 });
 /** Turns off the business's shared key, so only personal keys work (turn it on again with "rotate key"). */
 app.post('/api/tenants/:tid/shared-key/off', tenantAccess(), async (c) => {
@@ -1026,7 +1131,7 @@ app.post('/api/me/2fa/disable', async (c) => {
 });
 
 /** Deletes everything about one customer (their request under data-protection law). */
-app.delete('/api/chats/:tid/:phone', tenantAccess(), phoneOk, async (c) => {
+app.delete('/api/chats/:tid/:phone', tenantAccess(), phoneOk, mineOnly, async (c) => {
   const { tid, phone } = c.req.param();
   const removed = await forgetCustomer(c.env, tid, phone);
   await recordEvent(c.env, 'customer_deleted', `+${phone.slice(0, 4)}… (${removed.messages} messages, ${removed.files} files)`, tid);
@@ -1037,6 +1142,10 @@ app.delete('/api/chats/:tid/:phone', tenantAccess(), phoneOk, async (c) => {
 app.get('/api/media/:tid/:file', tenantAccess(), async (c) => {
   const { tid, file } = c.req.param();
   if (!MEDIA_FILE.test(file)) return fail(c, 400, 'Invalid file name');
+  if (onlyFor(c.get('auth'))) { // an agent: only files from the chats of their own leads
+    const row = await c.env.DB.prepare('SELECT l.assigned_to FROM messages m JOIN leads l ON l.tenant_id = m.tenant_id AND l.phone = m.phone WHERE m.tenant_id = ? AND m.meta LIKE ? LIMIT 1').bind(tid, `%${file}%`).first();
+    if (!row || row.assigned_to !== onlyFor(c.get('auth'))) return fail(c, 404, 'File not found');
+  }
   const key = `inbound/${tid}/${file}`;
   const obj = (c.env.PRIVATE_MEDIA && await c.env.PRIVATE_MEDIA.get(key)) || await c.env.MEDIA.get(key); // older files may not be moved yet
   if (!obj) return fail(c, 404, 'File not found');

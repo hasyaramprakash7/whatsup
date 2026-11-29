@@ -11,7 +11,7 @@ export function rowToTenant(r) {
   return {
     _id: r.id, businessName: r.business_name, industry: r.industry, phoneNumberId: r.phone_number_id, wabaId: r.waba_id,
     adminNotificationPhone: r.admin_phone, tier: r.tier, isActive: !!r.is_active,
-    profile: json(r.profile, {}), flow: json(r.flow, {}), ai: json(r.ai, {}), templates: json(r.templates, {}), sending: json(r.sending, {}),
+    profile: json(r.profile, {}), flow: json(r.flow, {}), ai: json(r.ai, {}), templates: json(r.templates, {}), sending: json(r.sending, {}), team: json(r.team, {}),
     createdAt: r.created_at, updatedAt: r.updated_at,
     // never sent to clients; used internally to decrypt the WhatsApp token
     _tokenEnc: r.access_token_enc,
@@ -32,9 +32,9 @@ export const tenantAccessToken = (env, tenant) => decryptToken(env.TOKEN_ENCRYPT
 const TENANT_COLS = {
   businessName: 'business_name', industry: 'industry', phoneNumberId: 'phone_number_id', wabaId: 'waba_id', accessTokenEnc: 'access_token_enc',
   apiKeyHash: 'api_key_hash', adminNotificationPhone: 'admin_phone', tier: 'tier', isActive: 'is_active',
-  profile: 'profile', flow: 'flow', ai: 'ai', templates: 'templates', sending: 'sending',
+  profile: 'profile', flow: 'flow', ai: 'ai', templates: 'templates', sending: 'sending', team: 'team',
 };
-const tenantValue = (k, v) => (['profile', 'flow', 'ai', 'templates', 'sending'].includes(k) ? JSON.stringify(v ?? {}) : k === 'isActive' ? (v ? 1 : 0) : v);
+const tenantValue = (k, v) => (['profile', 'flow', 'ai', 'templates', 'sending', 'team'].includes(k) ? JSON.stringify(v ?? {}) : k === 'isActive' ? (v ? 1 : 0) : v);
 
 export async function insertTenant(env, fields) {
   const id = newId();
@@ -61,6 +61,7 @@ const LEAD_COLS = {
   lastMessageAt: 'last_message_at', lastMessagePreview: 'last_message_preview', lastMessageDirection: 'last_message_direction',
   lastMessageSentBy: 'last_message_sent_by', lastInboundAt: 'last_inbound_at', unreadCount: 'unread_count', botPaused: 'bot_paused',
   language: 'language', campaignId: 'campaign_id', reachStatus: 'reach_status', cappedUntil: 'capped_until',
+  assignedTo: 'assigned_to', assignedAt: 'assigned_at',
 };
 const leadValue = (k, v) => (k === 'data' ? JSON.stringify(v || {}) : k === 'botPaused' ? (v ? 1 : 0) : v instanceof Date ? v.toISOString() : v ?? null);
 
@@ -108,8 +109,20 @@ export async function updateLeads(env, tenantId, whereSql, whereVals, set) {
   return res.results.map(rowToLead);
 }
 
-export async function listLeads(env, tenantId, { page = 1, limit = 50, status = '', search = '' } = {}) {
+/**
+ * Who may see which leads: `only` = an agent's member id (they see their own leads, nothing else);
+ * `assigned` = an owner's filter: a member id, 'none' (not assigned yet) or '' (everyone's).
+ */
+function ownerWhere(where, vals, { only = null, assigned = '' } = {}) {
+  if (only) { where.push('assigned_to = ?'); vals.push(only); return; }
+  if (assigned === 'none') where.push('assigned_to IS NULL');
+  else if (assigned) { where.push('assigned_to = ?'); vals.push(assigned); }
+}
+
+export async function listLeads(env, tenantId, { page = 1, limit = 50, status = '', search = '', only = null, assigned = '', language = '' } = {}) {
   const where = ['tenant_id = ?']; const vals = [tenantId];
+  ownerWhere(where, vals, { only, assigned });
+  if (language) { where.push(language === 'unknown' ? 'language IS NULL' : 'language = ?'); if (language !== 'unknown') vals.push(language); }
   if (status && LEAD_STATUSES.includes(status)) { where.push('status = ?'); vals.push(status); }
   if (search) { where.push('(name LIKE ? OR phone LIKE ?)'); vals.push(`%${search}%`, `%${search.replace(/\D/g, '') || search}%`); }
   const w = where.join(' AND ');
@@ -120,32 +133,36 @@ export async function listLeads(env, tenantId, { page = 1, limit = 50, status = 
   return { data: results.map(rowToLead), total: count.n, page, limit, pages: Math.max(Math.ceil(count.n / limit), 1) };
 }
 
-export async function leadStats(env, tenantId) {
+export async function leadStats(env, tenantId, { only = null } = {}) {
   const nowIsoStr = nowIso();
   const dayAgo = new Date(Date.now() - 864e5).toISOString();
-  const [byStatus, byDelivery, upcoming, misc] = await env.DB.batch([
-    env.DB.prepare('SELECT status, COUNT(*) AS n FROM leads WHERE tenant_id = ? GROUP BY status').bind(tenantId),
-    env.DB.prepare('SELECT broadcast_status AS s, COUNT(*) AS n FROM leads WHERE tenant_id = ? AND broadcast_status IS NOT NULL GROUP BY broadcast_status').bind(tenantId),
-    env.DB.prepare('SELECT * FROM leads WHERE tenant_id = ? AND booked_at >= ? ORDER BY booked_at ASC LIMIT 8').bind(tenantId, nowIsoStr),
+  const mine = only ? ' AND assigned_to = ?' : ''; const m = only ? [only] : [];
+  const [byStatus, byDelivery, upcoming, misc, unassigned] = await env.DB.batch([
+    env.DB.prepare(`SELECT status, COUNT(*) AS n FROM leads WHERE tenant_id = ?${mine} GROUP BY status`).bind(tenantId, ...m),
+    env.DB.prepare(`SELECT broadcast_status AS s, COUNT(*) AS n FROM leads WHERE tenant_id = ?${mine} AND broadcast_status IS NOT NULL GROUP BY broadcast_status`).bind(tenantId, ...m),
+    env.DB.prepare(`SELECT * FROM leads WHERE tenant_id = ?${mine} AND booked_at >= ? ORDER BY booked_at ASC LIMIT 8`).bind(tenantId, ...m, nowIsoStr),
     env.DB.prepare(`SELECT
         SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS newToday,
         SUM(CASE WHEN unread_count > 0 THEN 1 ELSE 0 END) AS unreadChats,
         SUM(CASE WHEN bot_paused = 1 AND last_message_direction = 'in' THEN 1 ELSE 0 END) AS needsReply
-      FROM leads WHERE tenant_id = ?`).bind(dayAgo, tenantId),
+      FROM leads WHERE tenant_id = ?${mine}`).bind(dayAgo, tenantId, ...m),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND status NOT IN ('CONVERTED', 'COLD') AND last_message_at IS NOT NULL").bind(tenantId),
   ]);
   const status = Object.fromEntries(LEAD_STATUSES.map((s) => [s, 0]));
   for (const r of byStatus.results) status[r.status] = r.n;
   const delivery = { SENT: 0, DELIVERED: 0, READ: 0, FAILED: 0 };
   for (const r of byDelivery.results) delivery[r.s] = r.n;
-  const m = misc.results[0] || {};
+  const mm = misc.results[0] || {};
   return {
     total: Object.values(status).reduce((a, b) => a + b, 0), status, delivery,
-    upcoming: upcoming.results.map(rowToLead), newToday: m.newToday || 0, unreadChats: m.unreadChats || 0, needsReply: m.needsReply || 0,
+    upcoming: upcoming.results.map(rowToLead), newToday: mm.newToday || 0, unreadChats: mm.unreadChats || 0, needsReply: mm.needsReply || 0,
+    unassigned: only ? 0 : unassigned.results[0]?.n || 0,
   };
 }
 
-export async function listChats(env, tenantId, { limit = 30, search = '', unread = false, before = null } = {}) {
+export async function listChats(env, tenantId, { limit = 30, search = '', unread = false, before = null, only = null, assigned = '' } = {}) {
   const where = ['tenant_id = ?', 'last_message_at IS NOT NULL']; const vals = [tenantId];
+  ownerWhere(where, vals, { only, assigned });
   if (search) {
     const digits = search.replace(/\D/g, '');
     where.push(digits ? '(name LIKE ? OR phone LIKE ?)' : 'name LIKE ?');
@@ -155,7 +172,7 @@ export async function listChats(env, tenantId, { limit = 30, search = '', unread
   if (before) { where.push('last_message_at < ?'); vals.push(before); }
   const [{ results }, u] = await env.DB.batch([
     env.DB.prepare(`SELECT * FROM leads WHERE ${where.join(' AND ')} ORDER BY last_message_at DESC LIMIT ?`).bind(...vals, limit),
-    env.DB.prepare('SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND unread_count > 0').bind(tenantId),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND unread_count > 0${only ? ' AND assigned_to = ?' : ''}`).bind(tenantId, ...(only ? [only] : [])),
   ]);
   return { data: results.map(rowToLead), hasMore: results.length === limit, unreadChats: u.results[0].n };
 }

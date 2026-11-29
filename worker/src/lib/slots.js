@@ -1,5 +1,6 @@
 // Appointment / visit slots with real dates, in the business's local time.
 import { timeWordsToEnglish } from './lang.js';
+import { calendar, ui } from './i18n/texts.js';
 // India has no daylight saving, so a fixed UTC offset is enough (SITE_UTC_OFFSET, default +05:30).
 let OFFSET_MIN = 330;
 /** Sets the UTC offset from the Worker env (called once per request). */
@@ -36,11 +37,6 @@ const MAX_DAYS_AHEAD = 60; // a tapped slot further out than this is treated as 
 const DAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const DAYS_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-// Telugu: buttons ("రేపు, 11 AM", "శని 28 నవం, 4 PM") and full dates ("శనివారం, 28 నవంబర్ 2026, 4:00 PM").
-const TE_DAYS_SHORT = ['ఆది', 'సోమ', 'మంగళ', 'బుధ', 'గురు', 'శుక్ర', 'శని'];
-const TE_DAYS_LONG = ['ఆదివారం', 'సోమవారం', 'మంగళవారం', 'బుధవారం', 'గురువారం', 'శుక్రవారం', 'శనివారం'];
-const TE_MONTHS = ['జన', 'ఫిబ్ర', 'మార్చి', 'ఏప్రి', 'మే', 'జూన్', 'జులై', 'ఆగ', 'సెప్టె', 'అక్టో', 'నవం', 'డిసెం'];
-const TE_MONTHS_LONG = ['జనవరి', 'ఫిబ్రవరి', 'మార్చి', 'ఏప్రిల్', 'మే', 'జూన్', 'జులై', 'ఆగస్టు', 'సెప్టెంబర్', 'అక్టోబర్', 'నవంబర్', 'డిసెంబర్'];
 
 // A Date shifted so its getUTC* fields read as site-local wall-clock time.
 const toLocal = (date) => new Date(date.getTime() + OFFSET_MIN * 60000);
@@ -59,16 +55,18 @@ function sameLocalDay(a, b) {
   return a.getUTCFullYear() === b.getUTCFullYear() && a.getUTCMonth() === b.getUTCMonth() && a.getUTCDate() === b.getUTCDate();
 }
 
-/** Button title, at most 20 characters (WhatsApp limit): "Tomorrow, 11 AM" or "Sat 28 Nov, 4 PM". */
+/** Button title, at most 20 characters (WhatsApp limit): "Tomorrow, 11 AM" or "Sat 28 Nov, 4 PM" (in the customer's language). */
 function formatSlotShort(at, now = new Date(), lang = 'en') {
   const local = toLocal(at);
   const today = toLocal(now);
   const tomorrow = toLocal(fromLocal(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() + 1));
-  if (lang === 'te') {
+  const cal = lang && lang !== 'en' ? calendar(lang) : null;
+  if (cal) {
+    const U = ui(lang);
     const time = formatTime(local, local.getUTCMinutes() !== 0);
-    if (sameLocalDay(local, today)) return `ఈరోజు, ${time}`;
-    if (sameLocalDay(local, tomorrow)) return `రేపు, ${time}`;
-    const t = `${TE_DAYS_SHORT[local.getUTCDay()]} ${local.getUTCDate()} ${TE_MONTHS[local.getUTCMonth()]}, ${time}`;
+    if (sameLocalDay(local, today)) return `${U.today}, ${time}`;
+    if (sameLocalDay(local, tomorrow)) return `${U.tomorrow}, ${time}`;
+    const t = `${cal.daysShort[local.getUTCDay()]} ${local.getUTCDate()} ${cal.monthsShort[local.getUTCMonth()]}, ${time}`;
     if (t.length <= 20) return t; // WhatsApp button limit; otherwise the English form below
   }
   if (sameLocalDay(local, today)) return `Today, ${formatTime(local, local.getUTCMinutes() !== 0)}`;
@@ -76,10 +74,11 @@ function formatSlotShort(at, now = new Date(), lang = 'en') {
   return `${DAYS_SHORT[local.getUTCDay()]} ${local.getUTCDate()} ${MONTHS[local.getUTCMonth()]}, ${formatTime(local, false)}`;
 }
 
-/** Full wording for messages and the dashboard: "Saturday, 28 Nov 2026 at 4:00 PM". */
+/** Full wording for messages and the dashboard: "Saturday, 28 Nov 2026 at 4:00 PM" (or in the customer's language). */
 function formatSlotLong(at, lang = 'en') {
   const local = toLocal(at);
-  if (lang === 'te') return `${TE_DAYS_LONG[local.getUTCDay()]}, ${local.getUTCDate()} ${TE_MONTHS_LONG[local.getUTCMonth()]} ${local.getUTCFullYear()}, ${formatTime(local, true)}`;
+  const cal = lang && lang !== 'en' ? calendar(lang) : null;
+  if (cal) return `${cal.daysLong[local.getUTCDay()]}, ${local.getUTCDate()} ${cal.monthsLong[local.getUTCMonth()]} ${local.getUTCFullYear()}, ${formatTime(local, true)}`;
   return `${DAYS_LONG[local.getUTCDay()]}, ${local.getUTCDate()} ${MONTHS[local.getUTCMonth()]} ${local.getUTCFullYear()} at ${formatTime(local, true)}`;
 }
 

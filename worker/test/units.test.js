@@ -61,13 +61,31 @@ test('flow: Telugu texts are kept when valid and rejected when too long for What
 });
 
 test('translation: a text that loses a {placeholder} stays in English', async () => {
+  // IndicTrans2 gets lines with [1], [2]… in place of {placeholders}, *bold*, emojis; one answer drops its marker.
   const env = { AI: { run: async (model, input) => {
-    const keys = JSON.parse(input.messages[1].content);
-    return { response: Object.fromEntries(Object.keys(keys).map((k) => [k, k === 's.home.text' ? 'ప్రాజెక్ట్‌లు' : `తెలుగు ${keys[k]}`])) };
+    assert.equal(model, '@cf/ai4bharat/indictrans2-en-indic-1B');
+    assert.equal(input.target_language, 'tel_Telu');
+    return { translations: input.text.map((t) => (/Here are our projects/.test(t) ? 'మా ప్రాజెక్ట్‌లు ఇవి' : `తెలుగు ${t}`)) };
   } } };
-  const { te, skipped } = await translateFlow(env, TENANT.flow);
+  const { texts, skipped } = await translateFlow(env, TENANT.flow, { lang: 'te' });
   assert.ok(skipped.includes('s.home.text'), 'missing {area} → skipped');
-  assert.ok(te['s.area.text'].includes('{business}'));
+  assert.ok(texts['s.area.text'].includes('*{business}*'), 'bold placeholder kept exactly');
+  assert.ok(texts['s.area.text'].includes('🏠'), 'emoji kept');
+  assert.equal(texts['s.area.text'].split('\n').length, 2, 'line breaks kept');
+});
+
+test('every Indian language: detected from its script, a name, or Hinglish; asked by name switches at once', () => {
+  const cases = [['मुझे कल घर देखना है', 'hi'], ['मला उद्या घर बघायचे आहे', 'mr'], ['நாளை வீடு பார்க்க வேண்டும்', 'ta'], ['ನಾಳೆ ಮನೆ ನೋಡಬೇಕು', 'kn'],
+    ['നാളെ വീട് കാണണം', 'ml'], ['আমি কাল বাড়ি দেখতে চাই', 'bn'], ['আমি কাইলৈ ঘৰ চাব বিচাৰো', 'as'], ['મારે કાલે ઘર જોવું છે', 'gu'],
+    ['ਮੈਂ ਕੱਲ੍ਹ ਘਰ ਦੇਖਣਾ ਹੈ', 'pa'], ['ମୁଁ କାଲି ଘର ଦେଖିବାକୁ ଚାହେଁ', 'or'], ['مجھے کل گھر دیکھنا ہے', 'ur'], ['ᱟᱢᱟᱜ ᱚᱲᱟᱜ', 'sat'],
+    ['mujhe kal ghar dekhna hai, kitna price hai?', 'hi'], ['naaku repu illu chudali', 'te'], ['enakku naalai veedu paakanum', 'ta']];
+  for (const [t, lang] of cases) assert.equal(detectLanguage(t)?.lang, lang, t);
+  assert.deepEqual(detectLanguage('Tamil please'), { lang: 'ta', explicit: true });
+  assert.deepEqual(detectLanguage('हिंदी में बात करें'), { lang: 'hi', explicit: true });
+  assert.deepEqual(detectLanguage('kannadadalli'), { lang: 'kn', explicit: true });
+  // Devanagari is shared: the business's languages decide when nothing else tells
+  assert.equal(detectLanguage('घर चाहिए', { offered: ['en', 'mr', 'hi'] })?.lang, 'hi');
+  assert.equal(detectLanguage('नमस्कार घर', { current: 'mr' })?.lang, 'mr', 'stays in the customer’s own language');
 });
 
 test('AI replies never show internal codes', async () => {

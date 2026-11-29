@@ -26,6 +26,7 @@ export async function setup() {
   } });
   mock.module(lib('ai.js'), { namedExports: { aiDecide: async (...a) => { ai.calls++; return ai.decide(...a); } } });
   mock.module(lib('chatlog.js'), { namedExports: { publish: async () => {} } });
+  mock.module(lib('assign.js'), { namedExports: { autoAssign: async (env, tenant, lead) => lead } });
   mock.module(lib('geo.js'), { namedExports: {
     geocode: (...a) => ai.geocode(...a), reverseGeocode: async () => 'Somewhere',
     distanceKm: realGeo.distanceKm, kmLabel: realGeo.kmLabel, mapsLink: realGeo.mapsLink,
@@ -42,7 +43,8 @@ export async function setup() {
       sent.push({ who, kind, args });
       return { messages: [{ id: `wamid.test${sent.length}` }] };
     } });
-    let state = initial;
+    // A customer whose language is known picked it in this conversation (otherwise every new chat asks it first).
+    let state = initial || (language ? { stepId: null, unexpected: 0, done: false, updatedAt: Date.now(), langLocked: true } : undefined);
     const send = async (message) => {
       const from = sent.length;
       const tenant = structuredClone(ownTenant || TENANT); if (templates) tenant.templates = { ...tenant.templates, ...templates };

@@ -25,15 +25,20 @@ test('Telugu caption: labels, values and price in Telugu; name and place unchang
 test('descriptions are translated once, again only when the English changes', async () => {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE tenants (id TEXT, is_active INTEGER, flow TEXT); CREATE TABLE catalog_items (id TEXT, tenant_id TEXT, description TEXT, details TEXT);
-    INSERT INTO tenants VALUES ('t', 1, '{"i18n":{"te":{"s.a.text":"x"}}}'), ('en-only', 1, '{}');
+    CREATE TABLE leads (tenant_id TEXT, phone TEXT, language TEXT);
+    INSERT INTO tenants VALUES ('t', 1, '{}'), ('en-only', 1, '{}');
+    INSERT INTO leads VALUES ('t', '1', 'te'), ('t', '2', 'te'), ('t', '3', 'en'), ('en-only', '4', 'en');
     INSERT INTO catalog_items VALUES ('a', 't', 'Gated community.', '{}'), ('b', 'en-only', 'English only business.', '{}'), ('c', 't', '', '{}');`);
   const stmt = (sql, args = []) => ({ bind: (...a) => stmt(sql, a), run: async () => { db.prepare(sql).run(...args); }, all: async () => ({ results: db.prepare(sql).all(...args) }) });
   let calls = 0;
-  const env = { DB: { prepare: (s) => stmt(s) }, AI: { run: async () => { calls++; return { response: 'గేటెడ్ కమ్యూనిటీ.' }; } } };
-  assert.equal(await translateCatalogs(env), 1);
-  assert.equal(JSON.parse(db.prepare("SELECT details FROM catalog_items WHERE id='a'").get().details).te_description, 'గేటెడ్ కమ్యూనిటీ.');
+  const env = { DB: { prepare: (s) => stmt(s) }, AI: { run: async (m, input) => { calls++; return { translations: input.text.map(() => 'గేటెడ్ కమ్యూనిటీ.') }; } } };
+  assert.equal(await translateCatalogs(env), 1, 'only the language its customers use (Telugu), only businesses that have such customers');
+  const details = JSON.parse(db.prepare("SELECT details FROM catalog_items WHERE id='a'").get().details);
+  assert.equal(details.tr.te, 'గేటెడ్ కమ్యూనిటీ.');
   assert.equal(await translateCatalogs(env), 0, 'not translated again');
   db.exec(`UPDATE catalog_items SET description = 'Gated community with pool.' WHERE id = 'a'`);
   assert.equal(await translateCatalogs(env), 1, 'English changed → translated again');
   assert.equal(calls, 2);
+  db.exec(`INSERT INTO leads VALUES ('t', '5', 'hi')`);
+  assert.equal(await translateCatalogs(env), 1, 'a new customer language → that language too');
 });

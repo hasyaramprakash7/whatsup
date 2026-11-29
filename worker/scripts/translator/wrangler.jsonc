@@ -1,0 +1,7 @@
+// Local helper for `npm run translate:ui` only. Not deployed.
+{
+  "name": "whatsapp-agent-translator",
+  "main": "index.js",
+  "compatibility_date": "2025-06-01",
+  "ai": { "binding": "AI", "remote": true }
+}

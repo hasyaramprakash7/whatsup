@@ -63,8 +63,9 @@ async function ticketKey(env) {
   const raw = await crypto.subtle.digest('SHA-256', enc.encode(`ws-ticket:${base}`));
   return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 }
-export async function signWsTicket(env, tenantId, ttlSec = 60) {
-  const body = b64url(enc.encode(JSON.stringify({ t: String(tenantId), e: Math.floor(Date.now() / 1000) + ttlSec, n: b64url(crypto.getRandomValues(new Uint8Array(9))) })));
+/** member: an agent's id — their live updates then only carry their own leads. */
+export async function signWsTicket(env, tenantId, ttlSec = 60, member = null) {
+  const body = b64url(enc.encode(JSON.stringify({ t: String(tenantId), e: Math.floor(Date.now() / 1000) + ttlSec, n: b64url(crypto.getRandomValues(new Uint8Array(9))), ...(member ? { m: String(member) } : {}) })));
   const sig = b64url(new Uint8Array(await crypto.subtle.sign('HMAC', await ticketKey(env), enc.encode(body))));
   return `${body}.${sig}`;
 }
@@ -73,8 +74,8 @@ export async function verifyWsTicket(env, ticket, tenantId) {
     const [body, sig] = String(ticket || '').split('.');
     if (!body || !sig) return false;
     if (!(await crypto.subtle.verify('HMAC', await ticketKey(env), fromB64urlPad(sig), enc.encode(body)))) return false;
-    const { t, e } = JSON.parse(dec.decode(fromB64urlPad(body)));
-    return t === String(tenantId) && e >= Math.floor(Date.now() / 1000);
+    const { t, e, m } = JSON.parse(dec.decode(fromB64urlPad(body)));
+    return t === String(tenantId) && e >= Math.floor(Date.now() / 1000) ? { member: m || null } : false;
   } catch { return false; }
 }
 const fromB64urlPad = (s) => fromB64url(s + '='.repeat((4 - (s.length % 4)) % 4));

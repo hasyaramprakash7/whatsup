@@ -5,6 +5,7 @@ import { json } from '../lib/text.js';
 import { sendingSettings, sendingWindow, dailyLimit, usage, resolveParams, templateComponents, errorAction, pauseAll, setCampaignStatus, listCampaigns, PAUSE_REASONS } from '../lib/campaigns.js';
 import { outboundRecorder } from '../lib/chatlog.js';
 import { WhatsAppClient } from '../lib/whatsapp.js';
+import { agentFrame } from '../lib/live.js';
 import { notifyTenant, getSubscription, sendPush, deleteSubscription, testPushPayload, markSent } from '../lib/push.js';
 
 const MAX_ATTEMPTS = 3;
@@ -21,6 +22,9 @@ export class BusinessHub extends DurableObject {
     if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected a WebSocket', { status: 426 });
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
+    // An agent's dashboard: only that agent's leads (set by /ws from the signed ticket, never by the browser).
+    const member = request.headers.get('X-Agent-Member');
+    if (member) pair[1].serializeAttachment({ member });
     pair[1].send(JSON.stringify({ event: 'hello', data: { at: new Date().toISOString() } }));
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -28,7 +32,12 @@ export class BusinessHub extends DurableObject {
   async publish(event, data, tenantId) {
     const frame = JSON.stringify({ event, data });
     for (const ws of this.ctx.getWebSockets()) {
-      try { ws.send(frame); } catch { /* closed */ }
+      try {
+        const member = ws.deserializeAttachment()?.member;
+        if (!member) { ws.send(frame); continue; }
+        const out = agentFrame(event, data, member);
+        if (out) ws.send(out);
+      } catch { /* closed */ }
     }
     if (tenantId) {
       // Finish the phone notification before returning (background work can be cut off once this call ends),
@@ -49,7 +58,7 @@ export class BusinessHub extends DurableObject {
         title: name(lead, message.phone),
         body: (lead?.lastMessagePreview || message.text || 'New message').slice(0, 160),
         url: `/#/inbox/${message.phone}`, tag: `chat-${message.phone}`,
-      });
+      }, lead?.assignedTo || null);
     }
     if (event === 'alert' && data?.phone) {
       const booking = data.kind === 'booking';
@@ -57,15 +66,16 @@ export class BusinessHub extends DurableObject {
         title: booking ? `🎉 New booking · ${name(data, data.phone)}` : `📞 ${name(data, data.phone)} needs a person`,
         body: String(data.details || '').slice(0, 180),
         url: booking ? '/#/confirmed' : `/#/inbox/${data.phone}`, tag: `${data.kind}-${data.phone}`,
-      });
+      }, data.assignedTo || null);
     }
     return null;
   }
 
-  async notify(tenantId, kind, payload) {
+  /** assignedTo: the lead's agent — other agents' phones are not notified (owners always are). */
+  async notify(tenantId, kind, payload, assignedTo = null) {
     const tenant = await getTenant(this.env, tenantId).catch(() => null);
     const businessName = tenant ? (tenant.profile?.displayName || tenant.businessName) : '';
-    await notifyTenant(this.env, tenantId, kind, { ...payload, businessName });
+    await notifyTenant(this.env, tenantId, kind, { ...payload, businessName, assignedTo });
   }
 
   webSocketMessage() { /* dashboards only listen */ }
@@ -211,9 +221,13 @@ export class BusinessHub extends DurableObject {
     const headerImage = opts.image === 'project' ? item?.imageUrl : opts.image || null;
     const components = templateComponents(values, { named: !!opts.named, headerImage });
     const counted = !(rec.last_inbound_at && rec.last_inbound_at >= since); // wrote in the last 24 h → Meta doesn't count it
+    // "Each customer in their own language": the approved version in the customer's language, else the chosen one.
+    // (Campaigns made before this only knew Telugu: they try "te".)
+    let sentLang = c.template_lang;
     const send = async () => {
-      if (c.telugu && rec.language === 'te' && c.template_lang !== 'te') {
-        try { return await client.templateWith(rec.phone, c.template_name, 'te', components); }
+      const own = rec.language && rec.language !== String(c.template_lang).split('_')[0] ? (opts.versions ? opts.versions[rec.language] : rec.language === 'te' ? 'te' : null) : null;
+      if (c.telugu && own) {
+        try { const r = await client.templateWith(rec.phone, c.template_name, own, components); sentLang = own; return r; }
         catch (err) { if (!(err.code === 132001 || /does not exist/i.test(err.text || ''))) throw err; }
       }
       return client.templateWith(rec.phone, c.template_name, c.template_lang, components);
@@ -228,7 +242,7 @@ export class BusinessHub extends DurableObject {
       });
       await DB.prepare("UPDATE leads SET status = 'CONTACTED' WHERE tenant_id = ? AND phone = ? AND status = 'NEW'").bind(tenant._id, rec.phone).run();
       // A reply starts fresh — and goes straight to the campaign's project when it has one.
-      await this.env.CONVERSATION.get(this.env.CONVERSATION.idFromName(`${tenant._id}:${rec.phone}`)).reset({ itemId: c.item_id || null, lang: c.template_lang }).catch(() => {});
+      await this.env.CONVERSATION.get(this.env.CONVERSATION.idFromName(`${tenant._id}:${rec.phone}`)).reset({ itemId: c.item_id || null, lang: sentLang }).catch(() => {});
       if (leads[0]) await this.publish('lead:update', { lead: leads[0] });
       return counted ? 'counted' : 'free';
     } catch (err) {

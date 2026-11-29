@@ -1,6 +1,7 @@
 // Stores every WhatsApp message (customer, bot, AI, team, broadcast) and pushes it to open dashboards.
 import { markReplied } from './campaigns.js';
 import { insertMessage, upsertLead } from './db.js';
+import { autoAssign } from './assign.js';
 
 const MEDIA_LABELS = { image: '📷 Photo', video: '🎥 Video', audio: '🎤 Voice message', voice: '🎤 Voice message', document: '📄 Document', sticker: '💟 Sticker', location: '📍 Location', contacts: '👤 Contact', reaction: 'Reaction' };
 
@@ -94,7 +95,7 @@ function previewOf(type, text, meta) {
 }
 
 /** Saves one message, updates the lead's inbox fields and notifies dashboards. Never throws. */
-export async function recordMessage(env, { tenantId, phone, direction, sentBy, type, text = '', meta = null, waMessageId = null, status, profileName = null }) {
+export async function recordMessage(env, { tenantId, phone, direction, sentBy, type, text = '', meta = null, waMessageId = null, status, profileName = null, tenant = null }) {
   try {
     const message = await insertMessage(env, { tenantId, phone, direction, sentBy, type, text, meta, waMessageId, status: status || (direction === 'in' ? 'received' : 'sent') });
     const set = {
@@ -105,6 +106,8 @@ export async function recordMessage(env, { tenantId, phone, direction, sentBy, t
     let lead = await upsertLead(env, tenantId, phone, { set, onInsert: { status: 'ENGAGED', name: profileName || '' }, incUnread: direction === 'in' });
     // Use the customer's WhatsApp profile name when we don't have one yet.
     if (lead && profileName && !lead.name) lead = await upsertLead(env, tenantId, phone, { set: { name: String(profileName).slice(0, 80) } });
+    // A customer nobody has yet: share them out first, so the right agent is notified of this very message.
+    if (lead && direction === 'in' && tenant && !lead.assignedTo) lead = await autoAssign(env, tenant, lead, 'new').catch((err) => { console.warn('[Assign]', err.message); return lead; });
     await publish(env, tenantId, 'message:new', { message, lead });
     return { message, lead };
   } catch (err) {
@@ -117,8 +120,8 @@ export async function recordMessage(env, { tenantId, phone, direction, sentBy, t
 export const outboundRecorder = (env, tenantId, sentBy) => (payload, response) =>
   recordMessage(env, { tenantId, phone: payload.to, direction: 'out', sentBy, ...describeOutbound(payload), waMessageId: response?.messages?.[0]?.id || null });
 
-export async function recordInbound(env, tenantId, from, message, profileName) {
-  const out = await recordMessage(env, { tenantId, phone: from, direction: 'in', sentBy: 'customer', ...describeInbound(message), waMessageId: message.id || null, profileName });
+export async function recordInbound(env, tenantId, from, message, profileName, tenant = null) {
+  const out = await recordMessage(env, { tenantId, phone: from, direction: 'in', sentBy: 'customer', ...describeInbound(message), waMessageId: message.id || null, profileName, tenant });
   await markReplied(env, tenantId, from).catch(() => {}); // counts as "replied" for the campaign that messaged them
   return out;
 }

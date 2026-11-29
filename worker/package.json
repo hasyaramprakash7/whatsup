@@ -13,7 +13,9 @@
     "deploy:staging": "npm test && wrangler deploy --env staging",
     "db:migrate:staging": "wrangler d1 migrations apply whatsapp-agent-staging --remote --env staging",
     "deploy:quick": "npm test && wrangler deploy",
-    "check:staging": "node scripts/staging-check.mjs smoke"
+    "check:staging": "node scripts/staging-check.mjs smoke",
+    "translate:ui": "node scripts/translate-ui.mjs",
+    "translator": "wrangler dev --config scripts/translator/wrangler.jsonc --port 8799"
   },
   "dependencies": {
     "hono": "4.13.19"

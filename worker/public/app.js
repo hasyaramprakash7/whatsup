@@ -176,6 +176,44 @@
   const getKey = () => store.get(KEY_STORAGE, sessionStorage) || store.get(KEY_STORAGE);
   const bizName = () => state.tenant?.profile?.displayName || state.tenant?.businessName || '';
 
+  // ---------- languages (same list as the server: English + the 22 languages of India) ----------
+  const LANGUAGES = [['en', 'English', 'English'], ['hi', 'Hindi', 'हिंदी'], ['bn', 'Bengali', 'বাংলা'], ['te', 'Telugu', 'తెలుగు'], ['mr', 'Marathi', 'मराठी'],
+    ['ta', 'Tamil', 'தமிழ்'], ['ur', 'Urdu', 'اردو'], ['gu', 'Gujarati', 'ગુજરાતી'], ['kn', 'Kannada', 'ಕನ್ನಡ'], ['ml', 'Malayalam', 'മലയാളം'], ['or', 'Odia', 'ଓଡ଼ିଆ'],
+    ['pa', 'Punjabi', 'ਪੰਜਾਬੀ'], ['as', 'Assamese', 'অসমীয়া'], ['mai', 'Maithili', 'मैथिली'], ['sat', 'Santali', 'ᱥᱟᱱᱛᱟᱲᱤ'], ['ks', 'Kashmiri', 'کٲشُر'],
+    ['ne', 'Nepali', 'नेपाली'], ['sd', 'Sindhi', 'سنڌي'], ['kok', 'Konkani', 'कोंकणी'], ['doi', 'Dogri', 'डोगरी'], ['mni', 'Manipuri', 'মৈতৈলোন্'], ['brx', 'Bodo', 'बड़ो'],
+    ['sa', 'Sanskrit', 'संस्कृतम्']].map(([code, name, native]) => ({ code, name, native }));
+  const LANG = Object.fromEntries(LANGUAGES.map((l) => [l.code, l]));
+  /** "Tamil · தமிழ்" (or "English"). */
+  const langLabel = (c) => (!LANG[c] ? c || '' : c === 'en' ? 'English' : `${LANG[c].name} · ${LANG[c].native}`);
+  /** A small tag with the customer's language (nothing for English / not known yet). */
+  const langPill = (c) => (c && c !== 'en' && LANG[c] ? `<span class="pill plain" title="Talks in ${esc(LANG[c].name)}">${esc(LANG[c].native)}</span>` : '');
+  const langOptions = (selected, { auto = false } = {}) => `${auto ? `<option value="" ${!selected ? 'selected' : ''}>🌐 Auto</option>` : ''}${LANGUAGES.map((l) => `<option value="${l.code}" ${selected === l.code ? 'selected' : ''}>${esc(langLabel(l.code))}</option>`).join('')}`;
+
+  // ---------- the team: who can be given leads (owners load it; agents only ever see their own leads) ----------
+  const isAgent = () => state.auth?.memberRole === 'agent' && !isAdmin();
+  async function loadTeam() {
+    if (isAgent() || !state.tenantId) { state.team = null; return; }
+    try {
+      const d = await api('GET', `/team/${state.tenantId}`);
+      state.team = { members: d.members.filter((m) => !m.revokedAt), assignment: d.assignment, workload: d.workload || {} };
+    } catch { state.team = null; }
+  }
+  const memberName = (id) => (!id ? 'Nobody yet' : state.team?.members.find((m) => m.id === id)?.name || 'Someone removed');
+  /** "Assigned to" picker for one lead (owners). */
+  const assignSelect = (lead, id = 'assign-pick') => (!state.team || isAgent() ? '' : `<select id="${id}" class="lang-pick" title="Who handles this customer (they see only their own leads)">
+      <option value="" ${!lead.assignedTo ? 'selected' : ''}>👤 Nobody yet</option>
+      ${state.team.members.map((m) => `<option value="${esc(m.id)}" ${lead.assignedTo === m.id ? 'selected' : ''}>${esc(m.name)}${m.role === 'owner' ? ' (owner)' : ''}${m.available === false ? ' · away' : ''}</option>`).join('')}</select>`);
+  async function assignLeads(phones, memberId) {
+    const r = await api('POST', `/leads/${state.tenantId}/assign`, { phones, memberId: memberId || null });
+    toast(memberId ? `Given to ${memberName(memberId)}` : 'Not assigned any more', `${r.assigned} lead${r.assigned === 1 ? '' : 's'}${memberId ? ' — only they (and owners) see these now.' : ' — owners see them; share them out from Team & security.'}`);
+    loadTeam();
+    return r;
+  }
+  /** Owner filter for lists: everyone / nobody yet / one person. */
+  const assignFilterSelect = (value, id) => (!state.team || isAgent() ? '' : `<select id="${id}" class="input" style="width:auto">
+      <option value="" ${!value ? 'selected' : ''}>Everyone’s leads</option><option value="none" ${value === 'none' ? 'selected' : ''}>Not assigned yet</option>
+      ${state.team.members.map((m) => `<option value="${esc(m.id)}" ${value === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>`);
+
   async function authFetch(url, opts = {}) {
     const res = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${getKey()}` } });
     if (res.status === 401) { signOut('Your session expired or the key is no longer valid. Please sign in again.'); throw new Error('Not signed in'); }
@@ -788,7 +826,7 @@
   function resetTenantMemory() {
     state.inbox = null; state.builder = null; state.profileDraft = null; state.aiDraft = null; state.catalogAll = [];
     clearInterval(bcTimer); bcTimer = null;
-    Object.assign(bcData, { limit: null, reasons: {}, campaigns: [], templates: null, tplError: '', msg: null });
+    Object.assign(bcData, { limit: null, reasons: {}, campaigns: [], templates: null, tplError: '', msg: null, lang: '' });
     bc = null;
   }
   async function selectTenant(id, { silent } = {}) {
@@ -813,6 +851,7 @@
     }
     if (seq !== switchSeq) return; // another business was picked meanwhile: this answer is out of date
     applyTenantPayload(res);
+    await loadTeam();
     state.catalogAll = cat.data || []; useLayout(savedLayout());
     if (!changed) { state.inbox = null; state.builder = null; state.profileDraft = null; state.aiDraft = null; }
     connectLive();
@@ -874,6 +913,8 @@
       if (msg.event === 'message:new') onLiveMessage(msg.data);
       else if (msg.event === 'message:status') onLiveStatus(msg.data);
       else if (msg.event === 'lead:update') onLeadUpdate(msg.data.lead);
+      else if (msg.event === 'lead:removed') onLeadRemoved(msg.data);
+      else if (msg.event === 'leads:assigned') onLeadsAssigned();
       else if (msg.event === 'alert') onLiveAlert(msg.data);
     };
     ws.onclose = () => { clearInterval(live.ping); retryLater(); };
@@ -931,6 +972,24 @@
     const el = $(`.msg[data-id="${id}"] .meta`);
     if (el) el.outerHTML = metaHtml(m);
   }
+  /** A lead this dashboard may no longer show (deleted, or an agent's lead given to someone else). */
+  function onLeadRemoved({ phone } = {}) {
+    const ib = state.inbox;
+    if (!phone || !ib) return;
+    const had = ib.chats.delete(phone);
+    if (state.route.page === 'inbox') {
+      if (had) renderChatList();
+      if (ib.active === phone && isAgent()) { toast('This chat was given to someone else', 'It is no longer in your inbox.'); location.hash = '#/inbox'; }
+    }
+    if (isAgent() && state.route.page === 'leads') refreshLeads();
+  }
+  /** Many leads changed hands at once (shared out, someone removed): reload what is on screen. */
+  function onLeadsAssigned() {
+    if (state.route.page === 'inbox' && state.inbox) loadChats(true);
+    if (state.route.page === 'leads') refreshLeads();
+    if (state.route.page === 'overview') refreshOverview();
+    loadTeam();
+  }
   function onLeadUpdate(lead) {
     if (!lead || String(lead.tenantId) !== String(state.tenantId)) return;
     const ib = state.inbox;
@@ -970,6 +1029,33 @@
   };
   function renderNav() {
     const link = (p, extra = '') => `<a href="#/${p}" data-page="${p}" title="${esc(PAGES[p].title)}">${icon(PAGES[p].icon)}<span>${PAGES[p].title}</span>${extra}</a>`;
+    if (isAgent()) {
+      // Agents: their own leads only — inbox, leads, bookings. Settings, broadcasts and the team are for owners.
+      $('#nav').innerHTML = `
+        <div class="nav-label">My work</div>
+        ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}
+        <div class="nav-label">Me</div>
+        <a href="#" id="me-available" title="Tap to switch. Away: you get no new leads (your own leads stay yours)"></a>`;
+      $$('#nav a').forEach((a) => a.addEventListener('click', () => $('#shell').classList.remove('nav-open')));
+      const drawAvailable = (on) => { const a = $('#me-available'); if (!a) return; a.dataset.on = on ? '1' : ''; a.innerHTML = `${icon(on ? 'check' : 'pause')}<span>${on ? 'Available for new leads' : 'Away — no new leads'}</span>`; };
+      drawAvailable(true);
+      api('GET', '/me').then((r) => drawAvailable(r.available !== false)).catch(() => {});
+      $('#me-available').addEventListener('click', async (e) => {
+        e.preventDefault();
+        const on = !e.currentTarget.dataset.on;
+        try {
+          await api('POST', '/me/available', { available: on });
+          drawAvailable(on);
+          toast(on ? 'You are available' : 'You are away', on ? 'New leads can come to you again.' : 'No new leads come to you. Your own leads stay yours.');
+        } catch (err) { toast('Could not change it', err.message, { kind: 'error' }); }
+      });
+      const tab = (p, label, extra = '') => `<a href="#/${p}" data-page="${p}">${icon(PAGES[p].icon)}<span>${label}</span>${extra}</a>`;
+      $('#tabbar').innerHTML = `${tab('overview', 'Home')}${tab('inbox', 'Inbox', `<span class="badge nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${tab('leads', 'Leads')}${tab('confirmed', 'Bookings')}
+        <button type="button" id="tab-more">${icon('menu')}<span>More</span></button>`;
+      $('#tab-more').addEventListener('click', () => $('#shell').classList.add('nav-open'));
+      markActiveTab();
+      return;
+    }
     $('#nav').innerHTML = `
       <div class="nav-label">Workspace</div>
       ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('broadcast')}
@@ -1030,6 +1116,7 @@
     const [, page = 'overview', arg = null] = (location.hash || '#/overview').split('/');
     let p = PAGES[page] ? page : 'overview';
     if (PAGES[p].admin && !isAdmin()) p = 'overview';
+    if (isAgent() && !['overview', 'inbox', 'leads', 'confirmed'].includes(p)) p = 'overview'; // agents: their own leads only
     const prev = state.route.page;
     state.route = { page: p, arg: arg ? decodeURIComponent(arg) : null };
     $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === p));
@@ -1109,8 +1196,19 @@
     const att = [];
     if (s.unreadChats) att.push(`<div class="banner green">${icon('chat')}<div><strong>${s.unreadChats} unread conversation${s.unreadChats > 1 ? 's' : ''}.</strong> <a href="#/inbox">Open inbox →</a></div></div>`);
     if (s.needsReply) att.push(`<div class="banner">${icon('pause')}<div><strong>${s.needsReply} chat${s.needsReply > 1 ? 's' : ''} waiting on your team</strong> — the bot is paused there and the customer wrote last.</div></div>`);
-    if (!state.tenant.ai?.enabled) att.push(`<div class="banner blue">${icon('sparkle')}<div><strong>Turn on the AI assistant</strong> so customers get instant answers about prices, timings and FAQs. <a href="#/ai">Set it up →</a></div></div>`);
+    const agents = (state.team?.members || []).filter((m) => m.role === 'agent');
+    if (!isAgent() && s.unassigned && agents.length) att.push(`<div class="banner amber">${icon('users')}<div><strong>${s.unassigned} open lead${s.unassigned > 1 ? 's have' : ' has'} nobody handling ${s.unassigned > 1 ? 'them' : 'it'} yet.</strong>
+      <a href="#/leads" id="ov-see-unassigned">See them</a> · <a href="#" id="ov-share">Share them out between your agents →</a></div></div>`);
+    if (!state.tenant.ai?.enabled && !isAgent()) att.push(`<div class="banner blue">${icon('sparkle')}<div><strong>Turn on the AI assistant</strong> so customers get instant answers about prices, timings and FAQs. <a href="#/ai">Set it up →</a></div></div>`);
     $('#ov-attention').innerHTML = att.length ? `<div class="stack" style="gap:10px">${att.join('')}</div>` : '';
+    $('#ov-see-unassigned')?.addEventListener('click', () => { leadsState.assigned = 'none'; leadsState.page = 1; });
+    $('#ov-share')?.addEventListener('click', async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api('POST', `/leads/${state.tenantId}/share-out`, { how: state.team?.assignment?.mode === 'least' ? 'least' : 'turn' });
+        toast('Shared out', r.message); loadTeam(); refreshOverview();
+      } catch (err) { toast('Could not share them out', err.message, { kind: 'error' }); }
+    });
   }
   const refreshOverview = debounce(loadOverview, 600);
 
@@ -1124,7 +1222,8 @@
       <aside class="chat-list">
         <div class="chat-list-head">
           <div class="search">${icon('search', 'sm')}<input class="input" id="chat-search" placeholder="Search name or number" value="${esc(ib.search)}" /></div>
-          <div class="tabs"><button data-filter="all" class="${ib.filter === 'all' ? 'active' : ''}">All chats</button><button data-filter="unread" class="${ib.filter === 'unread' ? 'active' : ''}">Unread</button></div>
+          <div class="tabs"><button data-filter="all" class="${ib.filter === 'all' ? 'active' : ''}">${isAgent() ? 'My chats' : 'All chats'}</button><button data-filter="unread" class="${ib.filter === 'unread' ? 'active' : ''}">Unread</button></div>
+          ${assignFilterSelect(ib.assigned || '', 'chat-assigned')}
         </div>
         <div class="chats" id="chats"></div>
       </aside>
@@ -1132,6 +1231,7 @@
       <aside class="details" id="details"></aside>
     </div></div>`;
     $('#chat-search').addEventListener('input', debounce((e) => { ib.search = e.target.value.trim(); loadChats(true); }, 300));
+    $('#chat-assigned')?.addEventListener('change', (e) => { ib.assigned = e.target.value; loadChats(true); });
     $$('.tabs button', $('#page')).forEach((b) => b.addEventListener('click', () => {
       ib.filter = b.dataset.filter;
       $$('.tabs button', $('#page')).forEach((x) => x.classList.toggle('active', x === b));
@@ -1149,6 +1249,7 @@
     const q = new URLSearchParams({ limit: '30' });
     if (ib.search) q.set('search', ib.search);
     if (ib.filter === 'unread') q.set('unread', 'true');
+    if (ib.assigned) q.set('assigned', ib.assigned);
     if (last?.lastMessageAt) q.set('before', last.lastMessageAt);
     try {
       const res = await api('GET', `/chats/${state.tenantId}?${q}`);
@@ -1162,6 +1263,7 @@
     if (!ib || !el) return;
     let list = [...ib.chats.values()].filter((l) => l.lastMessageAt).sort((a, b) => new Date(b.lastMessageAt) - new Date(a.lastMessageAt));
     if (ib.filter === 'unread') list = list.filter((l) => l.unreadCount > 0 || l.phone === ib.active);
+    if (ib.assigned) list = list.filter((l) => (ib.assigned === 'none' ? !l.assignedTo : l.assignedTo === ib.assigned) || l.phone === ib.active);
     if (ib.search) { const s = ib.search.toLowerCase(); const dg = s.replace(/\D/g, ''); list = list.filter((l) => (l.name || '').toLowerCase().includes(s) || (dg && l.phone.includes(dg))); }
     if (!list.length) {
       el.innerHTML = `<div class="empty"><span class="section-icon">${icon('chat', 'lg')}</span><h3>${ib.search || ib.filter === 'unread' ? 'Nothing here' : 'No conversations yet'}</h3><p>${ib.search ? 'No chat matches your search.' : ib.filter === 'unread' ? "You're all caught up." : 'Chats appear here as soon as a customer messages you.'}</p></div>`;
@@ -1175,7 +1277,7 @@
         <div class="grow">
           <div class="top"><span class="name">${esc(displayName(l))}</span><span class="time">${shortWhen(l.lastMessageAt)}</span></div>
           <div class="bottom"><span class="preview">${by ? `<span style="opacity:.7">${by}: </span>` : ''}${esc(plain)}</span>${l.unreadCount ? `<span class="badge">${l.unreadCount}</span>` : ''}</div>
-          <div class="tags">${statusPill(l.status)}${l.language === 'te' ? '<span class="pill plain" title="Talks in Telugu">తె</span>' : ''}${l.botPaused ? `<span class="pill plain" title="Bot paused — your team is handling this chat">${icon('pause', 'sm')}Team</span>` : ''}</div>
+          <div class="tags">${statusPill(l.status)}${langPill(l.language)}${state.team && !isAgent() ? `<span class="pill plain" title="Who handles this customer">${icon('user', 'sm')}${esc(l.assignedTo ? memberName(l.assignedTo) : 'Nobody yet')}</span>` : ''}${l.botPaused ? `<span class="pill plain" title="Bot paused — your team is handling this chat">${icon('pause', 'sm')}Team</span>` : ''}</div>
         </div></div>`;
     }).join('') + (ib.hasMore ? '<div style="padding:12px;text-align:center" class="muted small">Scroll for more…</div>' : '');
     $$('.chat-item', el).forEach((item) => {
@@ -1222,8 +1324,8 @@
       <button class="btn icon ghost back" aria-label="Back to chats" id="conv-back">${icon('back')}</button>
       ${avatar(l.name, l.phone)}
       <div class="grow"><div class="name">${esc(displayName(l))}</div><div class="sub"><span>${esc(fmtPhone(l.phone))}</span>${statusPill(l.status)}</div></div>
-      <select id="lang-pick" class="lang-pick" title="Language the bot uses with this customer (set automatically from what they write)">
-        <option value="" ${!l.language ? 'selected' : ''}>🌐 Auto</option><option value="en" ${l.language === 'en' ? 'selected' : ''}>English</option><option value="te" ${l.language === 'te' ? 'selected' : ''}>తెలుగు</option></select>
+      ${assignSelect(l)}
+      <select id="lang-pick" class="lang-pick" title="Language the bot uses with this customer (set automatically from what they write or pick)">${langOptions(l.language, { auto: true })}</select>
       <label class="switch bot-toggle" title="When the bot is off, only your team replies in this chat">
         <input type="checkbox" id="bot-toggle" ${l.botPaused ? '' : 'checked'} /><span class="track"></span><span class="lbl">${l.botPaused ? 'Bot paused' : 'Bot on'}</span></label>
       <button class="btn icon ghost" id="details-toggle" title="Customer details" aria-label="Customer details">${icon('panel')}</button>`;
@@ -1234,8 +1336,11 @@
       try {
         const { lead } = await api('PATCH', `/chats/${state.tenantId}/${l.phone}`, { language: e.target.value || null });
         onLeadUpdate(lead);
-        toast('Language updated', e.target.value === 'te' ? 'The bot will reply to this customer in Telugu.' : e.target.value === 'en' ? 'The bot will reply to this customer in English.' : 'The bot will pick the language from what the customer writes.');
+        toast('Language updated', e.target.value ? `The bot will reply to this customer in ${LANG[e.target.value]?.name || e.target.value}.` : 'The bot will pick the language from what the customer writes.');
       } catch (err) { toast('Could not change the language', err.message, { kind: 'error' }); }
+    });
+    $('#assign-pick')?.addEventListener('change', async (e) => {
+      try { await assignLeads([l.phone], e.target.value); } catch (err) { e.target.value = l.assignedTo || ''; toast('Could not assign', err.message, { kind: 'error' }); }
     });
     $('#bot-toggle').addEventListener('change', async (e) => {
       const botPaused = !e.target.checked;
@@ -1437,15 +1542,20 @@
   // ============================================================
   // Leads
   // ============================================================
-  const leadsState = { page: 1, status: '', search: '' };
+  const leadsState = { page: 1, status: '', search: '', assigned: '', language: '', picked: new Set() };
   function renderLeads() {
     $('#page').innerHTML = `<div class="page-inner">
-      <div class="page-head"><div><h1>Leads</h1><p>Everyone you've broadcast to or who has messaged ${esc(bizName())}.</p></div><span class="spacer"></span>
-        <a class="btn primary" href="#/broadcast">${icon('upload')}Import & broadcast</a></div>
+      <div class="page-head"><div><h1>${isAgent() ? 'My leads' : 'Leads'}</h1><p>${isAgent() ? 'The customers given to you. Only you (and the owners) see them.' : `Everyone you've broadcast to or who has messaged ${esc(bizName())}.`}</p></div><span class="spacer"></span>
+        ${isAgent() ? '' : `<a class="btn primary" href="#/broadcast">${icon('upload')}Import & broadcast</a>`}</div>
+      <div class="row wrap" style="gap:8px;margin-bottom:8px">${assignFilterSelect(leadsState.assigned, 'lead-assigned')}
+        <select id="lead-language" class="input" style="width:auto"><option value="">All languages</option><option value="unknown" ${leadsState.language === 'unknown' ? 'selected' : ''}>Language not known yet</option>${LANGUAGES.map((l) => `<option value="${l.code}" ${leadsState.language === l.code ? 'selected' : ''}>${esc(langLabel(l.code))}</option>`).join('')}</select>
+        <span id="lead-bulk" class="row" style="gap:6px" hidden></span></div>
       <div class="row wrap"><div class="filters" id="lead-filters"></div><span class="spacer"></span>
         <div class="search" style="width:min(280px,100%)">${icon('search', 'sm')}<input class="input" id="lead-search" placeholder="Search name or number" value="${esc(leadsState.search)}" /></div></div>
       <div class="card"><div class="table-wrap" id="leads-table"><div style="padding:20px;display:grid;gap:12px">${'<div class="skeleton" style="height:36px"></div>'.repeat(6)}</div></div><div id="leads-pager"></div></div></div>`;
     $('#lead-search').addEventListener('input', debounce((e) => { leadsState.search = e.target.value.trim(); leadsState.page = 1; loadLeads(); }, 300));
+    $('#lead-assigned')?.addEventListener('change', (e) => { leadsState.assigned = e.target.value; leadsState.page = 1; leadsState.picked.clear(); loadLeads(); });
+    $('#lead-language').addEventListener('change', (e) => { leadsState.language = e.target.value; leadsState.page = 1; loadLeads(); });
     loadLeads();
   }
   const refreshLeads = debounce(() => { if ($('#leads-table')) loadLeads(); }, 1500);
@@ -1453,6 +1563,8 @@
     const q = new URLSearchParams({ page: leadsState.page, limit: 50 });
     if (leadsState.status) q.set('status', leadsState.status);
     if (leadsState.search) q.set('search', leadsState.search);
+    if (leadsState.assigned) q.set('assigned', leadsState.assigned);
+    if (leadsState.language) q.set('language', leadsState.language);
     let res; let stats;
     try { [res, { data: stats }] = await Promise.all([api('GET', `/leads/${state.tenantId}?${q}`), api('GET', `/leads/${state.tenantId}/stats`)]); }
     catch (err) { $('#leads-table').innerHTML = `<div class="empty"><p>${esc(err.message)}</p></div>`; return; }
@@ -1467,9 +1579,13 @@
     }
     const cols = state.fields.filter((f) => f.type !== 'slots').slice(0, 3);
     const hasSlots = state.fields.some((f) => f.type === 'slots');
-    $('#leads-table').innerHTML = `<table class="table"><thead><tr><th>Customer</th>${cols.map((f) => `<th>${esc(f.label)}</th>`).join('')}${hasSlots ? '<th>Booking</th>' : ''}<th>Delivery</th><th>Status</th><th>Last activity</th><th></th></tr></thead><tbody>
+    const owner = !!state.team && !isAgent();
+    $('#leads-table').innerHTML = `<table class="table"><thead><tr>${owner ? '<th style="width:28px"><input type="checkbox" id="lead-all" title="Select this page" /></th>' : ''}<th>Customer</th>${owner ? '<th>Handled by</th>' : ''}<th>Language</th>${cols.map((f) => `<th>${esc(f.label)}</th>`).join('')}${hasSlots ? '<th>Booking</th>' : ''}<th>Delivery</th><th>Status</th><th>Last activity</th><th></th></tr></thead><tbody>
       ${res.data.map((l) => `<tr>
+        ${owner ? `<td><input type="checkbox" class="lead-pick" data-phone="${esc(l.phone)}" ${leadsState.picked.has(l.phone) ? 'checked' : ''} /></td>` : ''}
         <td><div class="person">${avatar(l.name, l.phone)}<div><strong>${esc(displayName(l))}</strong><small>${esc(fmtPhone(l.phone))}</small></div></div></td>
+        ${owner ? `<td>${l.assignedTo ? esc(memberName(l.assignedTo)) : '<span class="muted">Nobody yet</span>'}</td>` : ''}
+        <td>${l.language ? esc(langLabel(l.language)) : '<span class="muted">—</span>'}</td>
         ${cols.map((f) => `<td>${l.data?.[f.field] ? esc(l.data[f.field]) : '<span class="muted">—</span>'}</td>`).join('')}
         ${hasSlots ? `<td>${l.bookedAt ? esc(bookedLabel(l)) : '<span class="muted">—</span>'}</td>` : ''}
         <td>${deliveryPill(l)}</td>
@@ -1481,8 +1597,30 @@
     $('#leads-pager').innerHTML = `<div class="pager"><span>Showing ${from}–${from + res.data.length - 1} of ${res.total.toLocaleString()}</span><span class="spacer"></span>
       <button class="btn sm" id="pg-prev" ${res.page <= 1 ? 'disabled' : ''}>${icon('back', 'sm')}Prev</button><span>Page ${res.page} of ${res.pages}</span>
       <button class="btn sm" id="pg-next" ${res.page >= res.pages ? 'disabled' : ''}>Next</button></div>`;
+    if (owner) wireLeadPicks(res.data);
     $('#pg-prev').addEventListener('click', () => { leadsState.page -= 1; loadLeads(); });
     $('#pg-next').addEventListener('click', () => { leadsState.page += 1; loadLeads(); });
+  }
+
+  /** Ticked leads → "Give to …" (owners). The choice stays while moving between pages. */
+  function wireLeadPicks(rows) {
+    const bulk = $('#lead-bulk');
+    const draw = () => {
+      const n = leadsState.picked.size;
+      bulk.hidden = !n;
+      bulk.innerHTML = n ? `<strong>${n} selected</strong><select id="lead-give" class="input" style="width:auto"><option value="">Give to…</option>
+        ${state.team.members.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}${m.available === false ? ' (away)' : ''}</option>`).join('')}<option value="__none">Nobody (back to owners)</option></select>
+        <button class="btn sm ghost" id="lead-clear">Clear</button>` : '';
+      $('#lead-give')?.addEventListener('change', async (e) => {
+        const v = e.target.value; if (!v) return;
+        try { await assignLeads([...leadsState.picked], v === '__none' ? null : v); leadsState.picked.clear(); loadLeads(); }
+        catch (err) { toast('Could not assign', err.message, { kind: 'error' }); e.target.value = ''; }
+      });
+      $('#lead-clear')?.addEventListener('click', () => { leadsState.picked.clear(); $$('.lead-pick').forEach((x) => { x.checked = false; }); draw(); });
+    };
+    $$('.lead-pick').forEach((x) => x.addEventListener('change', () => { if (x.checked) leadsState.picked.add(x.dataset.phone); else leadsState.picked.delete(x.dataset.phone); draw(); }));
+    $('#lead-all')?.addEventListener('change', (e) => { for (const l of rows) { if (e.target.checked) leadsState.picked.add(l.phone); else leadsState.picked.delete(l.phone); } $$('.lead-pick').forEach((x) => { x.checked = e.target.checked; }); draw(); });
+    draw();
   }
 
   // ============================================================
@@ -1667,11 +1805,18 @@
     const m = bcData.msg; const t = currentTpl();
     const cols = bc?.summary?.columns || [];
     const items = (state.catalogAll || []).filter((x) => x.active);
-    const hasTe = t && bcData.templates.some((x) => x.name === t.name && x.language === 'te' && t.language !== 'te');
+    const tplLang = (x) => String(x.language || '').split('_')[0].toLowerCase();
+    const others = t ? bcData.templates.filter((x) => x.name === t.name && !x.unsupported && tplLang(x) !== tplLang(t)) : [];
+    const hasTe = others.length > 0;
+    // Templates are shown for one language at a time (the one picked here), so the list stays short.
+    const langsHere = [...new Set(bcData.templates.map(tplLang))];
+    const showLang = bcData.lang && langsHere.includes(bcData.lang) ? bcData.lang : (t ? tplLang(t) : '');
+    const shown = bcData.templates.filter((x) => !showLang || tplLang(x) === showLang || tplKey(x) === m.key);
     const sample = [...(bc?.sel || [])].map((p) => bc.contacts?.find((x) => x.phone === p)).find(Boolean);
     const preview = t ? t.body.replace(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g, (x, k) => previewValues(t, m, sample).find((v) => v.key === k)?.text ?? x) : '';
     el.innerHTML = `
-      <label class="field" style="margin:0"><span>Template (approved by Meta)</span><select class="input" id="bc-tpl">${bcData.templates.map((x) => `<option value="${esc(tplKey(x))}" ${tplKey(x) === m.key ? 'selected' : ''} ${x.unsupported ? 'disabled' : ''}>${esc(x.name)} · ${esc(x.language)} · ${esc(String(x.category || '').toLowerCase())}${x.unsupported ? ` — has ${esc(x.unsupported)}` : ''}</option>`).join('')}</select></label>
+      ${langsHere.length > 1 ? `<label class="field" style="margin:0"><span>Template language</span><select class="input" id="bc-lang">${langsHere.map((c) => `<option value="${esc(c)}" ${c === showLang ? 'selected' : ''}>${esc(LANG[c] ? langLabel(c) : c)} (${bcData.templates.filter((x) => tplLang(x) === c).length})</option>`).join('')}</select></label>` : ''}
+      <label class="field" style="margin:0"><span>Template (approved by Meta)</span><select class="input" id="bc-tpl">${shown.map((x) => `<option value="${esc(tplKey(x))}" ${tplKey(x) === m.key ? 'selected' : ''} ${x.unsupported ? 'disabled' : ''}>${esc(x.name)} · ${esc(x.language)} · ${esc(String(x.category || '').toLowerCase())}${x.unsupported ? ` — has ${esc(x.unsupported)}` : ''}</option>`).join('')}</select></label>
       <label class="field" style="margin:0"><span>Project / product this message is about</span><select class="input" id="bc-item"><option value="">None — replies start the normal flow</option>${items.map((x) => `<option value="${esc(x._id)}" ${x._id === m.itemId ? 'selected' : ''}>${esc(x.name)}${x.price ? ` · ${esc(x.price)}` : ''}</option>`).join('')}</select>
         <span class="hint">With a project, a reply ("Hi", "Price?", a voice note) gets its photo and goes straight to booking the site visit.</span></label>
       ${t?.header?.format === 'IMAGE' ? `<div class="stack" style="gap:6px"><strong class="small">Photo at the top</strong><div class="row wrap" style="gap:12px">
@@ -1685,7 +1830,7 @@
         ${p.src === 'text' ? `<input class="input grow" data-arg="${esc(k)}" maxlength="200" placeholder="Text for everyone" value="${esc(p.arg || '')}" />` : ''}</div>`; }).join('')}</div>` : ''}
       ${t ? `<div class="stack" style="gap:4px"><strong class="small">Preview${sample ? ` (for ${esc(sample.name || '+' + sample.phone)})` : ''}</strong><div class="wa-bubble" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:10px 12px;white-space:pre-wrap">${wa(preview)}</div>
         ${t.buttons?.length ? `<div class="row wrap" style="gap:6px">${t.buttons.map((b) => `<span class="pill plain">${esc(b.text)}</span>`).join('')}</div>` : ''}</div>` : ''}
-      ${hasTe ? `<label class="row" style="gap:6px"><input type="checkbox" id="bc-te" ${m.telugu ? 'checked' : ''} />Telugu customers get the Telugu version of this template</label>` : ''}
+      ${hasTe ? `<label class="row" style="gap:6px"><input type="checkbox" id="bc-te" ${m.telugu ? 'checked' : ''} />Each customer gets this template in their own language — approved in ${esc(others.map((x) => LANG[tplLang(x)]?.name || x.language).join(', '))}; everyone else gets ${esc(LANG[tplLang(t)]?.name || t.language)}</label>` : ''}
       <div class="row wrap" style="gap:12px;align-items:center"><strong class="small">Start</strong>
         <label class="row" style="gap:6px"><input type="radio" name="bc-when" value="now" ${m.when !== 'later' ? 'checked' : ''} />Now</label>
         <label class="row" style="gap:6px"><input type="radio" name="bc-when" value="later" ${m.when === 'later' ? 'checked' : ''} />Later</label>
@@ -1698,6 +1843,12 @@
     const redraw = () => { drawMsg(); drawSendSummary(); };
     el.addEventListener('change', (e) => {
       const m = bcData.msg; const x = e.target; if (!m) return;
+      if (x.id === 'bc-lang') {
+        bcData.lang = x.value;
+        const first = (bcData.templates || []).find((y) => String(y.language || '').split('_')[0].toLowerCase() === x.value && !y.unsupported);
+        if (first) { m.key = tplKey(first); m.params = defaultParams(first); m.telugu = false; }
+        return redraw();
+      }
       if (x.id === 'bc-tpl') { m.key = x.value; const t = currentTpl(); if (t) m.params = defaultParams(t); m.telugu = false; return redraw(); }
       if (x.id === 'bc-item') { m.itemId = x.value; return redraw(); }
       if (x.name === 'bc-img') { m.image = x.value; return redraw(); }
@@ -1733,7 +1884,7 @@
     let startAt;
     if (m.when === 'later') { const d = new Date(m.startAt); if (!m.startAt || Number.isNaN(d.getTime())) return { error: 'Choose the start date and time.' }; startAt = d.toISOString(); }
     return { templateName: t.name, templateLang: t.language, params: t.vars.map((k) => ({ key: k, src: m.params[k].src, arg: m.params[k].arg || '' })),
-      itemId: m.itemId || null, headerImage, telugu: !!m.telugu, startAt, name: m.name.trim() };
+      itemId: m.itemId || null, headerImage, telugu: !!m.telugu, ownLanguage: !!m.telugu, startAt, name: m.name.trim() };
   }
   /** "1,000 people · about ₹860 · about 4 days at 250 a day" under the Send button. */
   function drawSendSummary() {
@@ -2119,7 +2270,7 @@
     renderTeluguCard();
   }
 
-  // ---- Telugu wording: customers who write or speak Telugu get these texts (empty = the English is used) ----
+  // ---- Wording in other languages: customers who write, speak or pick a language get these texts (empty = the English) ----
   /** The flow's customer-facing texts with their WhatsApp limits — same keys as the server (lang.flowStrings). */
   function teluguKeys(d) {
     const out = [];
@@ -2139,31 +2290,40 @@
     for (const [k, v] of Object.entries(d.messages || {})) if (v) out.push({ key: `m.${k}`, en: v, label: `Reply · ${(MESSAGE_LABELS[k] || [k])[0]}`, max: 4096, long: true });
     return out;
   }
+  // The language being edited in the "other languages" card (the first non-English one the business has, else Hindi).
+  const trState = { lang: null };
   function renderTeluguCard() {
     const card = $('#te-card'); if (!card) return;
-    const d = state.builder.draft; const te = d.i18n?.te || {};
-    const keys = teluguKeys(d); const done = keys.filter((k) => te[k.key]).length;
-    card.innerHTML = `<div class="card-head"><span class="section-icon" style="background:#fef3c7;color:#b45309">${icon('chat')}</span><div><h2>తెలుగు · Telugu wording</h2>
-        <p>Customers who write or speak Telugu get these texts. An empty box uses the English. ${done}/${keys.length} translated.</p></div><span class="spacer"></span>
-        <button type="button" class="btn sm primary" id="te-auto">${icon('sparkle', 'sm')}${done ? 'Translate the empty ones' : 'Auto-translate to Telugu'}</button></div>
-      <details class="card-body" ${done ? '' : 'open'}><summary class="muted small" style="cursor:pointer">Show / edit the Telugu texts</summary>
+    const d = state.builder.draft;
+    const have = Object.keys(d.i18n || {}).filter((c) => LANG[c] && c !== 'en');
+    const lang = trState.lang || have[0] || (state.tenant?.ai?.languages || []).find((c) => c !== 'en') || 'hi';
+    trState.lang = lang;
+    const L = LANG[lang]; const tr = d.i18n?.[lang] || {};
+    const keys = teluguKeys(d); const done = keys.filter((k) => tr[k.key]).length;
+    card.innerHTML = `<div class="card-head"><span class="section-icon" style="background:#fef3c7;color:#b45309">${icon('chat')}</span><div><h2>Other languages · ${esc(L.native)}</h2>
+        <p>Customers who write, speak or pick ${esc(L.name)} get these texts. The bot also translates them by itself the first time a customer uses a language; here you can check and correct them. An empty box uses the English. ${done}/${keys.length} in ${esc(L.name)}.</p></div><span class="spacer"></span>
+        <select id="tr-lang" style="width:auto" title="Language to see / edit">${LANGUAGES.filter((l) => l.code !== 'en').map((l) => `<option value="${l.code}" ${l.code === lang ? 'selected' : ''}>${esc(langLabel(l.code))}${d.i18n?.[l.code] ? ' ✓' : ''}</option>`).join('')}</select>
+        <button type="button" class="btn sm primary" id="te-auto">${icon('sparkle', 'sm')}${done ? 'Translate the empty ones' : `Auto-translate to ${esc(L.name)}`}</button></div>
+      <details class="card-body" ${done ? '' : 'open'}><summary class="muted small" style="cursor:pointer">Show / edit the ${esc(L.name)} texts</summary>
         <div class="stack" style="margin-top:12px">${keys.map((k) => `
           <label class="field"><span>${esc(k.label)} <span class="muted small">— ${esc(k.en.replace(/\s+/g, ' ').slice(0, 70))}${k.en.length > 70 ? '…' : ''}</span></span>
-            ${k.long ? `<textarea rows="2" data-te="${esc(k.key)}" maxlength="${k.max}" placeholder="${esc(k.en)}">${esc(te[k.key] || '')}</textarea>`
-              : `<input class="input" data-te="${esc(k.key)}" maxlength="${k.max}" placeholder="${esc(k.en)}" value="${esc(te[k.key] || '')}" />`}</label>`).join('')}</div></details>`;
+            ${k.long ? `<textarea rows="2" data-te="${esc(k.key)}" maxlength="${k.max}" placeholder="${esc(k.en)}" dir="auto">${esc(tr[k.key] || '')}</textarea>`
+              : `<input class="input" data-te="${esc(k.key)}" maxlength="${k.max}" placeholder="${esc(k.en)}" value="${esc(tr[k.key] || '')}" dir="auto" />`}</label>`).join('')}</div></details>`;
     hydrateIcons(card);
+    $('#tr-lang').addEventListener('change', (e) => { trState.lang = e.target.value; renderTeluguCard(); });
     card.querySelectorAll('[data-te]').forEach((el) => el.addEventListener('input', () => {
-      d.i18n = d.i18n || {}; d.i18n.te = d.i18n.te || {};
-      if (el.value.trim()) d.i18n.te[el.dataset.te] = el.value; else delete d.i18n.te[el.dataset.te];
+      d.i18n = d.i18n || {}; d.i18n[lang] = d.i18n[lang] || {};
+      if (el.value.trim()) d.i18n[lang][el.dataset.te] = el.value; else delete d.i18n[lang][el.dataset.te];
+      if (d.i18nSrc?.[lang]) delete d.i18nSrc[lang][el.dataset.te]; // typed by a person: never replaced automatically
       markBuilderDirty();
     }));
     $('#te-auto').addEventListener('click', async (e) => {
       const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="spinner"></span> Translating…';
       try {
-        const res = await api('POST', `/tenants/${state.tenantId}/translate`, { flow: d, onlyMissing: !!done });
-        d.i18n = { te: res.te }; markBuilderDirty(); renderTeluguCard();
-        toast('Telugu ready — check it, then Save & publish', res.skipped?.length ? `${res.skipped.length} text(s) were too long for WhatsApp or lost a {placeholder} — they stay in English; you can type them in.` : 'Every text was translated.', { timeout: 9000 });
-      } catch (x) { toast('Could not translate', x.message, { kind: 'error' }); b.disabled = false; b.textContent = 'Auto-translate to Telugu'; }
+        const res = await api('POST', `/tenants/${state.tenantId}/translate`, { flow: d, lang, onlyMissing: !!done });
+        d.i18n = { ...(d.i18n || {}), [lang]: res.texts }; markBuilderDirty(); renderTeluguCard();
+        toast(`${L.name} ready — check it, then Save & publish`, res.skipped?.length ? `${res.skipped.length} text(s) were too long for WhatsApp or lost a {placeholder} — they stay in English; you can type them in.` : 'Every text was translated.', { timeout: 9000 });
+      } catch (x) { toast('Could not translate', x.message, { kind: 'error' }); b.disabled = false; b.textContent = `Auto-translate to ${L.name}`; }
     });
   }
 
@@ -2693,8 +2853,11 @@
               <div class="grid-2"><label class="field"><span>Max AI replies per day</span><input class="input" name="dailyLimit" type="number" min="0" max="20000" value="${esc(a.dailyLimit ?? 300)}" /><span class="hint">Controls cost. After this the bot uses its normal replies.</span></label>
                 <label class="field"><span>After the flow is finished</span><label class="switch" style="margin-top:8px"><input type="checkbox" name="answerAfterFlow" ${a.answerAfterFlow !== false ? 'checked' : ''} /><span class="track"></span>Keep answering questions</label></label></div>
               <label class="field"><span>Language your customers speak in voice notes</span>
-                <select name="voiceLanguage">${[['te', 'Telugu'], ['ta', 'Tamil'], ['kn', 'Kannada'], ['ml', 'Malayalam'], ['mr', 'Marathi'], ['gu', 'Gujarati'], ['bn', 'Bengali'], ['pa', 'Punjabi'], ['or', 'Odia'], ['ur', 'Urdu'], ['hi', 'Hindi only'], ['en', 'English only'], ['auto', 'Detect automatically']].map(([v, l]) => `<option value="${v}" ${(a.voiceLanguage || 'te') === v ? 'selected' : ''}>${l}${v.length === 2 && !['hi', 'en'].includes(v) ? ' (plus English & Hindi)' : ''}</option>`).join('')}</select>
+                <select name="voiceLanguage">${[['te', 'Telugu'], ['ta', 'Tamil'], ['kn', 'Kannada'], ['ml', 'Malayalam'], ['mr', 'Marathi'], ['gu', 'Gujarati'], ['bn', 'Bengali'], ['pa', 'Punjabi'], ['or', 'Odia'], ['ur', 'Urdu'], ['as', 'Assamese'], ['ne', 'Nepali'], ['sd', 'Sindhi'], ['sa', 'Sanskrit'], ['hi', 'Hindi only'], ['en', 'English only'], ['auto', 'Detect automatically']].map(([v, l]) => `<option value="${v}" ${(a.voiceLanguage || 'te') === v ? 'selected' : ''}>${l}${v.length === 2 && !['hi', 'en'].includes(v) ? ' (plus English & Hindi)' : ''}</option>`).join('')}</select>
                 <span class="hint">Voice notes are written down in this language. Indian languages sound alike to the speech engine, so this stops Telugu being written as Tamil or Gujarati.</span></label>
+              <div class="field"><span>Languages on the “choose your language” list</span>
+                <div class="row wrap" style="gap:6px 14px;margin-top:6px" id="ai-langs">${LANGUAGES.map((l) => `<label class="row" style="gap:6px"><input type="checkbox" name="languages" value="${l.code}" ${l.code === 'en' ? 'checked disabled' : !(a.languages || []).length || a.languages.includes(l.code) ? 'checked' : ''} />${esc(l.code === 'en' ? 'English' : `${l.native} (${l.name})`)}</label>`).join('')}</div>
+                <span class="hint">New customers pick their language from this list (9 per page, then “More languages”). Customers who simply write in any Indian language — or type its name, like “Tamil” — are answered in it even if it is not ticked. The AI and the bot then reply in that language; your flow is translated into it automatically the first time (check it in Flow Builder → Other languages).</span></div>
               <div class="field"><span>When the AI answers</span>
                 <div class="seg" role="radiogroup" style="display:flex;gap:16px;margin-top:6px">
                   <label class="row" style="gap:6px"><input type="radio" name="schedule" value="always" ${a.schedule !== 'hours' ? 'checked' : ''} />24/7 (always)</label>
@@ -2716,7 +2879,7 @@
               <div id="ai-a"></div></div></div>
         </div></div></div>`;
     const form = $('#ai-form');
-    const readForm = () => ({ enabled: $('#ai-enabled').checked, tone: form.tone.value, instructions: form.instructions.value, dailyLimit: Number(form.dailyLimit.value), answerAfterFlow: form.answerAfterFlow.checked, voiceLanguage: form.voiceLanguage.value, schedule: form.querySelector('[name=schedule]:checked')?.value || 'always', hoursFrom: form.hoursFrom.value, hoursTo: form.hoursTo.value, days: [...form.querySelectorAll('[name=days]:checked')].map((x) => Number(x.value)) });
+    const readForm = () => ({ enabled: $('#ai-enabled').checked, tone: form.tone.value, instructions: form.instructions.value, dailyLimit: Number(form.dailyLimit.value), answerAfterFlow: form.answerAfterFlow.checked, voiceLanguage: form.voiceLanguage.value, languages: ((ticked) => (ticked.length >= LANGUAGES.length - 1 ? [] : ['en', ...ticked]))([...form.querySelectorAll('[name=languages]:checked:not([disabled])')].map((x) => x.value)), schedule: form.querySelector('[name=schedule]:checked')?.value || 'always', hoursFrom: form.hoursFrom.value, hoursTo: form.hoursTo.value, days: [...form.querySelectorAll('[name=days]:checked')].map((x) => Number(x.value)) });
     form.addEventListener('input', () => { state.aiDraft.draft = readForm(); state.aiDraft.dirty = true; });
     form.addEventListener('change', (e) => { if (e.target.name === 'schedule') $('#ai-hours').hidden = e.target.value !== 'hours'; });
     const save = async (okMsg) => {
@@ -2986,10 +3149,78 @@
   // Team & security: one key per person, roles, 2-step sign-in, who did what
   // ============================================================
   const teamState = { scope: null };
+  // ---- Sharing the work: how new leads go to the agents ----
+  const SHARE_MODES = [
+    ['off', 'By hand only', 'New leads wait with the owners; you give each one to someone (Leads page or the chat).'],
+    ['turn', 'In turn', 'Each new lead goes to the next available agent: Ravi, Priya, Ravi, Priya…'],
+    ['least', 'Least busy first', 'Each new lead goes to the available agent with the fewest open leads.'],
+    ['rules', 'By rules', 'By what the customer says: their language, or an answer in your flow (e.g. area “Kokapet” → Ravi).'],
+  ];
+  const sharingDraft = { rules: null };
+  function sharingCard(d, people) {
+    const a = d.assignment || { mode: 'off', fallback: 'turn', rules: [] };
+    const agents = people.filter((m) => m.role === 'agent');
+    sharingDraft.rules = sharingDraft.rules || structuredClone(a.rules || []);
+    const fields = state.fields.filter((f) => f.type !== 'slots');
+    const ruleRow = (r, i) => `<div class="row wrap rule" data-i="${i}" style="gap:6px;align-items:center">
+        <select data-k="kind" style="width:auto"><option value="language" ${r.kind === 'language' ? 'selected' : ''}>Language is</option><option value="field" ${r.kind !== 'language' ? 'selected' : ''}>Answer to</option></select>
+        ${r.kind === 'language'
+          ? `<select data-k="value" style="width:auto">${LANGUAGES.filter((l) => l.code !== 'en').map((l) => `<option value="${l.code}" ${r.value === l.code ? 'selected' : ''}>${esc(langLabel(l.code))}</option>`).join('')}<option value="en" ${r.value === 'en' ? 'selected' : ''}>English</option></select>`
+          : `<select data-k="field" style="width:auto">${fields.map((f) => `<option value="${esc(f.field)}" ${r.field === f.field ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select><span class="muted small">contains</span><input class="input" data-k="value" style="width:140px" value="${esc(r.value || '')}" placeholder="e.g. Kokapet" />`}
+        <span class="muted small">→</span><select data-k="memberId" style="width:auto">${agents.map((m) => `<option value="${esc(m.id)}" ${r.memberId === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>
+        <button type="button" class="btn sm ghost danger" data-del="${i}">${icon('trash', 'sm')}</button></div>`;
+    return `<div class="card" id="sharing"><div class="card-head"><span class="section-icon green">${icon('users')}</span><div><h2>How new leads are shared</h2>
+        <p>Give each agent their own customers. An agent sees only the leads given to them — in the Inbox, Leads, Confirmed and on their phone. Owners see everything.</p></div></div>
+      <div class="card-body stack">
+        ${agents.length ? '' : `<div class="banner amber">${icon('info')}<div>Add at least one person with the role <strong>Agent</strong> above first.</div></div>`}
+        <div class="stack" style="gap:6px">${SHARE_MODES.map(([v, t, hint]) => `<label class="row" style="gap:8px;align-items:flex-start"><input type="radio" name="share-mode" value="${v}" ${a.mode === v ? 'checked' : ''} ${!agents.length && v !== 'off' ? 'disabled' : ''} />
+          <span><strong>${t}</strong><br><span class="muted small">${hint}</span></span></label>`).join('')}</div>
+        <div id="share-rules" class="stack" style="gap:8px" ${a.mode === 'rules' ? '' : 'hidden'}>
+          <div id="rule-list" class="stack" style="gap:6px">${sharingDraft.rules.map(ruleRow).join('') || '<p class="muted small">No rules yet.</p>'}</div>
+          <div class="row wrap" style="gap:8px"><button type="button" class="btn sm" id="rule-add-lang">${icon('plus', 'sm')}Language rule</button>${fields.length ? `<button type="button" class="btn sm" id="rule-add-field">${icon('plus', 'sm')}Answer rule</button>` : ''}</div>
+          <label class="field"><span>When no rule fits</span><select id="share-fallback" style="width:auto">
+            <option value="turn" ${a.fallback === 'turn' ? 'selected' : ''}>Share in turn once the conversation is done</option>
+            <option value="least" ${a.fallback === 'least' ? 'selected' : ''}>Give to the least busy agent once the conversation is done</option>
+            <option value="none" ${a.fallback === 'none' ? 'selected' : ''}>Keep with the owners (give it by hand)</option></select></label>
+          <p class="hint">Rules are checked top to bottom; the first one that fits wins. An agent who is away is skipped.</p></div>
+        <div class="row wrap" style="gap:8px"><button class="btn primary" id="share-save" ${agents.length ? '' : 'disabled'}>${icon('check', 'sm')}Save</button>
+          <button class="btn" id="share-now" ${agents.length ? '' : 'disabled'} title="Give every open lead that nobody has yet to the available agents">${icon('users', 'sm')}Share out unassigned leads now</button></div>
+        <p class="hint">Phone notifications for a lead go to its agent (and to owners). Agents can mark themselves <em>Away</em> to stop getting new leads.</p>
+      </div></div>`;
+  }
+  function wireSharing(d, scope) {
+    const box = $('#sharing'); if (!box) return;
+    const redraw = () => { const keep = box.querySelector('[name=share-mode]:checked')?.value; d.assignment = { ...(d.assignment || {}), mode: keep, fallback: $('#share-fallback')?.value || 'turn' }; box.outerHTML = sharingCard(d, d.members.filter((m) => !m.revokedAt)); hydrateIcons($('#sharing')); wireSharing(d, scope); };
+    $$('[name=share-mode]', box).forEach((r) => r.addEventListener('change', () => { $('#share-rules').hidden = r.value !== 'rules' || !r.checked; }));
+    $$('.rule', box).forEach((row) => row.addEventListener('change', (e) => {
+      const r = sharingDraft.rules[Number(row.dataset.i)]; const k = e.target.dataset.k; if (!r || !k) return;
+      r[k] = e.target.value;
+      if (k === 'kind') { r.value = r.kind === 'language' ? 'hi' : ''; r.field = r.kind === 'field' ? (state.fields[0]?.field || '') : undefined; redraw(); }
+    }));
+    $$('[data-del]', box).forEach((b) => b.addEventListener('click', () => { sharingDraft.rules.splice(Number(b.dataset.del), 1); redraw(); }));
+    const firstAgent = () => d.members.find((m) => !m.revokedAt && m.role === 'agent')?.id || '';
+    $('#rule-add-lang')?.addEventListener('click', () => { sharingDraft.rules.push({ kind: 'language', value: 'hi', memberId: firstAgent() }); redraw(); });
+    $('#rule-add-field')?.addEventListener('click', () => { sharingDraft.rules.push({ kind: 'field', field: state.fields.find((f) => f.type !== 'slots')?.field || '', value: '', memberId: firstAgent() }); redraw(); });
+    $('#share-save')?.addEventListener('click', async () => {
+      const mode = box.querySelector('[name=share-mode]:checked')?.value || 'off';
+      try {
+        const { data } = await api('PUT', `/tenants/${scope}/assignment`, { mode, fallback: $('#share-fallback')?.value || 'turn', rules: sharingDraft.rules });
+        d.assignment = data; sharingDraft.rules = null; await loadTeam();
+        toast('Saved', mode === 'off' ? 'New leads wait with the owners.' : 'New leads are now shared automatically.');
+        renderTeam();
+      } catch (x) { toast('Could not save', x.message, { kind: 'error' }); }
+    });
+    $('#share-now')?.addEventListener('click', async () => {
+      const mode = box.querySelector('[name=share-mode]:checked')?.value;
+      try { const r = await api('POST', `/leads/${scope}/share-out`, { how: mode === 'least' ? 'least' : 'turn' }); toast('Shared out', r.message); await loadTeam(); renderTeam(); }
+      catch (x) { toast('Could not share out', x.message, { kind: 'error' }); }
+    });
+  }
   async function renderTeam() {
+    sharingDraft.rules = null;
     const scope = teamState.scope || (isAdmin() && !state.tenantId ? 'admin' : state.tenantId);
     teamState.scope = scope;
-    $('#page').innerHTML = `<div class="page-inner"><div class="page-head"><div><h1>Team & security</h1><p>One key per person, 2-step sign-in, and a record of who did what.</p></div></div>
+    $('#page').innerHTML = `<div class="page-inner"><div class="page-head"><div><h1>Team & security</h1><p>One key per person, who handles which leads, 2-step sign-in, and a record of who did what.</p></div></div>
       <div id="team-body"><div class="skeleton" style="height:200px"></div></div></div>`;
     let d;
     try { d = await api('GET', `/team/${scope}`); }
@@ -2997,14 +3228,17 @@
     const me = d.me || state.auth;
     const when = (t) => (t ? new Date(t).toLocaleString() : '—');
     const people = d.members.filter((m) => !m.revokedAt);
+    if (scope === state.tenantId) state.team = { members: people, assignment: d.assignment, workload: d.workload || {} };
     $('#team-body').innerHTML = `
       ${isAdmin() ? `<div class="row wrap" style="gap:8px;margin-bottom:12px"><span class="muted small">Team of</span>
         <select id="team-scope" style="width:auto">${state.tenantId ? `<option value="${esc(state.tenantId)}" ${scope === state.tenantId ? 'selected' : ''}>${esc(bizName())}</option>` : ''}<option value="admin" ${scope === 'admin' ? 'selected' : ''}>Bluxury staff (all businesses)</option></select></div>` : ''}
       <div class="overview-grid"><div class="stack">
         <div class="card"><div class="card-head"><span class="section-icon">${icon('users')}</span><div><h2>People</h2><p>Each person signs in with their own key. Removing someone signs them out everywhere at once.</p></div></div>
           <div class="card-body stack">
-            ${people.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Role</th><th>2-step</th><th>Last active</th><th></th></tr></thead><tbody>
+            ${people.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Role</th>${scope !== 'admin' ? '<th>Leads</th><th>New leads</th>' : ''}<th>2-step</th><th>Last active</th><th></th></tr></thead><tbody>
               ${people.map((m) => `<tr><td data-label="Name"><strong>${esc(m.name)}</strong>${m.id === me.memberId ? ' <span class="pill plain">You</span>' : ''}</td><td data-label="Role">${m.role === 'agent' ? 'Agent' : 'Owner'}</td>
+                ${scope !== 'admin' ? `<td data-label="Leads">${((w) => `<a href="#/leads" data-see="${esc(m.id)}">${w.open} open</a>${w.waiting ? ` · <span class="pill d-FAILED">${w.waiting} waiting</span>` : ''}<br><span class="muted small">${w.won} won of ${w.total}</span>`)(d.workload?.[m.id] || { open: 0, waiting: 0, won: 0, total: 0 })}</td>
+                <td data-label="New leads">${m.role === 'agent' ? `<label class="switch" title="Away: gets no new leads (their own leads stay theirs)"><input type="checkbox" data-available="${esc(m.id)}" ${m.available !== false ? 'checked' : ''} /><span class="track"></span>${m.available !== false ? 'Available' : 'Away'}</label>` : '<span class="muted small">Sees all</span>'}</td>` : ''}
                 <td data-label="2-step">${m.twoStep ? '<span class="pill d-READ">On</span>' : '<span class="pill plain">Off</span>'}</td><td data-label="Last active">${esc(when(m.lastUsedAt))}</td>
                 <td>${m.id === me.memberId ? '' : `<button class="btn sm ghost danger" data-revoke="${esc(m.id)}">${icon('trash', 'sm')}Remove</button>`}</td></tr>`).join('')}
             </tbody></table></div>` : '<p class="muted">No personal keys yet — everyone uses the shared key. Add each person below.</p>'}
@@ -3014,6 +3248,7 @@
               <button class="btn primary">${icon('plus', 'sm')}Add person</button></form>
             <div id="team-new-key"></div>
           </div></div>
+        ${scope !== 'admin' ? sharingCard(d, people) : ''}
         ${scope !== 'admin' ? `<div class="card"><div class="card-head"><span class="section-icon amber">${icon('key')}</span><div><h2>Shared business key</h2><p>${d.sharedKeyOn ? 'On — anyone with it can sign in. Turn it off once everyone has a personal key.' : 'Off — only personal keys work.'}</p></div></div>
           ${d.sharedKeyOn ? `<div class="card-body"><button class="btn danger" id="shared-off">${icon('key', 'sm')}Turn off the shared key</button><p class="hint">Needs at least one owner with a personal key. You can create a new shared key later in Settings.</p></div>` : ''}</div>` : ''}
       </div><div class="stack">
@@ -3039,9 +3274,15 @@
       } catch (x) { toast('Could not add', x.message, { kind: 'error' }); }
     });
     $$('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
-      if (!confirm('Remove this person? Their key stops working and they are signed out everywhere.')) return;
-      try { await api('DELETE', `/team/${scope}/${b.dataset.revoke}`); toast('Removed'); renderTeam(); } catch (x) { toast('Could not remove', x.message, { kind: 'error' }); }
+      if (!confirm('Remove this person? Their key stops working and they are signed out everywhere. Their open leads go back to the owners (and are shared out to the other agents if sharing is on).')) return;
+      try { const r = await api('DELETE', `/team/${scope}/${b.dataset.revoke}`); toast('Removed', r.released ? `${r.released} lead(s) moved${r.shared ? ` — ${r.shared} shared out to the other agents` : ' back to the owners'}.` : ''); await loadTeam(); renderTeam(); } catch (x) { toast('Could not remove', x.message, { kind: 'error' }); }
     }));
+    $$('[data-available]').forEach((b) => b.addEventListener('change', async () => {
+      try { await api('PATCH', `/team/${scope}/${b.dataset.available}`, { available: b.checked }); toast(b.checked ? 'Available again' : 'Marked away', b.checked ? 'New leads can go to them.' : 'No new leads go to them; their own leads stay theirs.'); await loadTeam(); renderTeam(); }
+      catch (x) { b.checked = !b.checked; toast('Could not change it', x.message, { kind: 'error' }); }
+    }));
+    $$('[data-see]').forEach((a) => a.addEventListener('click', () => { leadsState.assigned = a.dataset.see; leadsState.page = 1; }));
+    if (scope !== 'admin') wireSharing(d, scope);
     $('#shared-off')?.addEventListener('click', async () => {
       if (!confirm('Turn off the shared key? Only personal keys will work. Anyone signed in with the shared key is signed out within 12 hours (or 30 days if they chose to stay signed in).')) return;
       try { await api('POST', `/tenants/${scope}/shared-key/off`); toast('Shared key turned off'); renderTeam(); } catch (x) { toast('Could not turn off', x.message, { kind: 'error' }); }

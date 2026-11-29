@@ -13,6 +13,18 @@ One Cloudflare Worker runs everything: the dashboard, the API, the Meta webhook 
 
 Industry templates (real estate, clinic, salon, restaurant, coaching, shop, general) live in `src/lib/templates.js`; every step is editable in the dashboard's Flow Builder.
 
+## Languages (English + the 22 languages of India)
+
+- **Which language:** a new customer picks from a list (9 per page, then "More languages"); the business chooses which languages are on it (AI Assistant page). A customer who writes in any Indian script, in Hinglish / Tenglish / Tanglish, or types a language's name ("Tamil", "हिंदी में") is switched to it at once. Code: `src/lib/i18n/languages.js`.
+- **The bot's fixed texts** (booking, cancel, "please choose below"…) are stored translated in `src/lib/i18n/translations.js`. They were made once with Cloudflare's IndicTrans2 model (`npm run translator`, then `npm run translate:ui`); corrections checked by a person go in `src/lib/i18n/manual.js` and always win.
+- **The business's own flow** is translated automatically the first time a customer uses a language, then stored; owners check / correct it in Flow Builder → Other languages.
+- **AI answers** are written in English by the chat model and translated by IndicTrans2 (correct spelling and script); names in `*stars*`, prices and links are kept exactly.
+- **Broadcasts:** templates are shown per language, and "each customer in their own language" sends the approved version in the customer's language.
+
+## Sharing leads with the team
+
+Team & security → *How new leads are shared*: by hand, in turn, least busy first, or by rules (language, or an answer such as area → agent). An **agent sees only their own leads** — inbox, leads, bookings, live updates and phone notifications — enforced by the server (`src/lib/assign.js`). Agents can mark themselves *Away*; a removed agent's leads go back and are shared out again.
+
 ## Run locally
 
 ```powershell
@@ -32,7 +44,16 @@ META_APP_SECRET=<Meta app secret>            # or ALLOW_UNSIGNED_WEBHOOKS=true f
 # GRAPH_BASE_URL=http://127.0.0.1:4999       # optional: point sends at a fake WhatsApp API while testing
 ```
 
-Open http://localhost:8787 and sign in with `ADMIN_API_KEY`. Workers AI always runs on Cloudflare (uses your account's AI allowance) even in local dev.
+Open http://localhost:8787 and sign in with `ADMIN_API_KEY`. Workers AI always runs on Cloudflare (uses your account's AI allowance) even in local dev. If wrangler says "unable to verify the first certificate", set `NODE_OPTIONS=--use-system-ca`.
+
+Try it without WhatsApp (with `ALLOW_UNSIGNED_WEBHOOKS=true` and `GRAPH_BASE_URL=http://127.0.0.1:4999` in `.dev.vars`):
+
+```powershell
+node scripts/seed-local.mjs     # demo business, 10 projects, 2 agents + an owner (keys in worker/.dev.keys)
+node scripts/chat-local.mjs     # chat as a customer in the terminal, in any language
+```
+
+(Set `$env:LOCAL_URL='http://127.0.0.1:<port>'` first if `wrangler dev` is not on port 8787.)
 
 ## Deploy
 

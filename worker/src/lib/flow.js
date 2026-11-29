@@ -1,6 +1,7 @@
 // Validation for the Flow Builder, Business Profile and AI settings, plus small flow helpers.
 import { DEFAULT_MESSAGES } from './templates.js';
 import { flowStrings, stringLimit } from './lang.js';
+import { isLang, LANG_BY_CODE } from './i18n/languages.js';
 
 export const STEP_TYPES = ['choice', 'question', 'slots', 'send', 'finish'];
 export const QUESTION_INPUTS = ['text', 'name', 'email', 'phone', 'number', 'date', 'location', 'file'];
@@ -119,20 +120,25 @@ export function validateFlow(input) {
     if (v.length > 4096) errors.push(`Message "${k}" must be 4096 characters or fewer.`);
     messages[k] = v;
   }
-  // Telugu wording: { te: { "<key>": "<text>" } } with the keys of lang.flowStrings (texts of steps/options that no longer
-  // exist are dropped; a missing one falls back to the English text).
+  // Wording in other languages: { "<lang>": { "<key>": "<text>" } } with the keys of lang.flowStrings (texts of steps /
+  // options that no longer exist are dropped; a missing one falls back to the English text). i18nSrc remembers the
+  // English each automatic translation was made from, so a changed English text is translated again.
   const value = { enabled: input.enabled !== false, template: str(input.template) || null, steps, messages };
-  const te = input.i18n?.te && typeof input.i18n.te === 'object' ? input.i18n.te : null;
-  if (te) {
-    const keys = new Set(Object.keys(flowStrings(value)));
+  const keys = new Set(Object.keys(flowStrings(value)));
+  for (const [lang, texts] of Object.entries(input.i18n && typeof input.i18n === 'object' ? input.i18n : {})) {
+    if (!isLang(lang) || lang === 'en' || !texts || typeof texts !== 'object') continue;
     const clean = {};
-    for (const [k, v] of Object.entries(te)) {
+    for (const [k, v] of Object.entries(texts)) {
       const t = str(v);
       if (!keys.has(k) || !t) continue;
-      if (t.length > stringLimit(k, value)) { errors.push(`Telugu text "${k}" is longer than WhatsApp allows (${stringLimit(k, value)} characters).`); continue; }
+      if (t.length > stringLimit(k, value)) { errors.push(`${LANG_BY_CODE[lang].name} text "${k}" is longer than WhatsApp allows (${stringLimit(k, value)} characters).`); continue; }
       clean[k] = t;
     }
-    value.i18n = { te: clean };
+    if (Object.keys(clean).length) {
+      value.i18n = { ...(value.i18n || {}), [lang]: clean };
+      const src = input.i18nSrc?.[lang];
+      if (src && typeof src === 'object') value.i18nSrc = { ...(value.i18nSrc || {}), [lang]: Object.fromEntries(Object.entries(src).filter(([k, v]) => clean[k] && typeof v === 'string')) };
+    }
   }
   return { value, errors };
 }
@@ -165,7 +171,7 @@ export function validateProfile(input) {
   return { value, errors };
 }
 
-export const VOICE_LANGUAGES = ['te', 'ta', 'kn', 'ml', 'mr', 'gu', 'bn', 'pa', 'or', 'ur', 'hi', 'en', 'auto'];
+export const VOICE_LANGUAGES = ['te', 'ta', 'kn', 'ml', 'mr', 'gu', 'bn', 'pa', 'or', 'ur', 'as', 'ne', 'sd', 'sa', 'hi', 'en', 'auto'];
 export function validateAi(input) {
   const errors = [];
   const a = input && typeof input === 'object' ? input : {};
@@ -182,6 +188,9 @@ export function validateAi(input) {
     days: Array.isArray(a.days) ? [...new Set(a.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort() : [0, 1, 2, 3, 4, 5, 6],
     // The local language customers speak in voice notes (besides English and Hindi), so they are written down correctly.
     voiceLanguage: VOICE_LANGUAGES.includes(a.voiceLanguage) ? a.voiceLanguage : 'te',
+    // Languages on the customer's "choose your language" list, in order (empty = all 23). Customers who write in
+    // any other Indian language are still answered in it.
+    languages: Array.isArray(a.languages) ? [...new Set(a.languages.filter(isLang))] : [],
   };
   const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
   if (!HHMM.test(value.hoursFrom) || !HHMM.test(value.hoursTo)) errors.push('AI hours: use times like 09:00 and 21:00.');

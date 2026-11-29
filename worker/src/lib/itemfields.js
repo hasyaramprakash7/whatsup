@@ -1,3 +1,4 @@
+import { text as fixedText, EN } from './i18n/texts.js';
 // Extra details a product/service has, depending on the business type (layout).
 // Shown in the dashboard form, sent in the WhatsApp photo caption and list, and given to the AI.
 // type: 'text' (free text, max 80) or 'select' (one of `options`).
@@ -95,27 +96,24 @@ export function cleanDetails(layout, raw, errors = []) {
   return out;
 }
 
-// ---------- captions in Telugu (fixed words from a dictionary: exact, instant, free) ----------
-const TE_LABELS = { config: 'కాన్ఫిగరేషన్', area: 'విస్తీర్ణం', floor: 'అంతస్తు', facing: 'ఫేసింగ్', possession: 'పొజెషన్', availability: 'అందుబాటు' };
-const TE_VALUES = {
-  East: 'తూర్పు', West: 'పడమర', North: 'ఉత్తరం', South: 'దక్షిణం', 'North-East': 'ఈశాన్యం', 'North-West': 'వాయువ్యం', 'South-East': 'ఆగ్నేయం', 'South-West': 'నైరుతి',
-  'Ready to move': 'రెడీ టు మూవ్ (వెంటనే నివసించవచ్చు)', 'Under construction': 'నిర్మాణంలో ఉంది', 'New launch': 'కొత్త లాంచ్',
-  Available: 'అందుబాటులో ఉంది', 'Few left': 'కొన్ని మాత్రమే మిగిలాయి', 'Sold out': 'అమ్ముడైపోయింది',
-  Villa: 'విల్లా', Plot: 'ప్లాట్', Commercial: 'కమర్షియల్',
-};
-const teValue = (key, v) => TE_VALUES[v] || (key === 'floor' ? v.replace(/^(\d+)(?:st|nd|rd|th)\s+floor$/i, '$1వ') : v);
-/** "₹95 Lakh" → "₹95 లక్షలు", "₹1.45 Cr" → "₹1.45 కోట్లు". */
-export const tePrice = (p) => String(p || '').replace(/\bLakhs?\b|\bLacs?\b|\bL\b/gi, 'లక్షలు').replace(/\bCrores?\b|\bCr\b/gi, 'కోట్లు');
-/** The photo caption for a Telugu customer (name and map stay as they are). */
-export function itemCaptionTe(it, englishCaption) {
-  if (!TE_LABELS || !(it.layout === 'real_estate' || Object.keys(it.details || {}).some((k) => TE_LABELS[k]))) {
-    return englishCaption(it); // other kinds of business: English until they get their own words
-  }
-  const pairs = itemFieldsFor(it.layout).filter((f) => !LOCATION_KEYS.has(f.key) && it.details?.[f.key]).map((f) => [TE_LABELS[f.key] || f.label, teValue(f.key, it.details[f.key])]);
-  const desc = it.details?.te_description || it.description || '';
+// ---------- captions in the customer's language (fixed words from i18n/translations.js: exact, instant, free) ----------
+const CAP_KEYS = ['config', 'area', 'floor', 'facing', 'possession', 'availability'];
+const word = (lang, key, fallback) => { const v = fixedText(lang, key); return v === key || v === EN[key] ? fallback : v; };
+const valueIn = (lang, key, v) => (EN[`val.${v}`] ? word(lang, `val.${v}`, v) : lang === 'te' && key === 'floor' ? v.replace(/^(\d+)(?:st|nd|rd|th)\s+floor$/i, '$1వ') : v);
+/** "₹95 Lakh" → "₹95 लाख" / "₹95 లక్షలు" (the customer's word for lakh / crore). */
+export const priceIn = (lang, p) => String(p || '').replace(/\bLakhs?\b|\bLacs?\b|\bL\b/gi, word(lang, 'lakh', 'Lakh')).replace(/\bCrores?\b|\bCr\b/gi, word(lang, 'crore', 'Cr'));
+export const tePrice = (p) => priceIn('te', p);
+/** The photo caption in the customer's language (name and map stay as they are). */
+export function itemCaptionIn(it, lang, englishCaption) {
+  if (!lang || lang === 'en') return englishCaption(it);
+  const desc = it.details?.tr?.[lang] || (lang === 'te' ? it.details?.te_description : null) || it.description || '';
+  if (!(it.layout === 'real_estate' || CAP_KEYS.some((k) => it.details?.[k]))) return englishCaption({ ...it, description: desc });
+  const pairs = itemFieldsFor(it.layout).filter((f) => !LOCATION_KEYS.has(f.key) && it.details?.[f.key])
+    .map((f) => [CAP_KEYS.includes(f.key) ? word(lang, `cap.${f.key}`, f.label) : f.label, valueIn(lang, f.key, it.details[f.key])]);
   const loc = locationLines(it);
-  return `*${it.name}*${it.price ? ` — ${tePrice(it.price)}` : ''}${pairs.length ? `\n${pairs.map(([k, v]) => `${k}: ${v}`).join('\n')}` : ''}${desc ? `\n${desc}` : ''}${loc ? `\n\n${loc}` : ''}`.slice(0, 1024);
+  return `*${it.name}*${it.price ? ` — ${priceIn(lang, it.price)}` : ''}${pairs.length ? `\n${pairs.map(([k, v]) => `${k}: ${v}`).join('\n')}` : ''}${desc ? `\n${desc}` : ''}${loc ? `\n\n${loc}` : ''}`.slice(0, 1024);
 }
+export const itemCaptionTe = (it, englishCaption) => itemCaptionIn(it, 'te', englishCaption);
 
 // ---------- location (address + map pin) ----------
 const LOCATION_KEYS = new Set(['address', 'pincode', 'map']);
