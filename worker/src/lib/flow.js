@@ -9,7 +9,7 @@ export const SEND_KINDS = ['text', 'document', 'location', 'catalog'];
 const ITEM_ID_RE = /^[0-9a-f-]{36}$/i;
 const itemId = (v) => (ITEM_ID_RE.test(String(v || '')) ? String(v) : null);
 export const STEP_STATUSES = ['ENGAGED', 'QUALIFIED', 'CONVERTED'];
-const SLOT_DAYS = ['TOMORROW', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+const SLOT_DAYS = ['DAILY', 'WEEKDAYS', 'TOMORROW', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
 
 const str = (v) => (v === undefined || v === null ? '' : String(v)).trim();
 const rand = () => crypto.getRandomValues(new Uint32Array(1))[0].toString(36).toUpperCase().slice(0, 6);
@@ -83,7 +83,7 @@ export function validateFlow(input) {
       step.input = QUESTION_INPUTS.includes(s?.input) ? s.input : 'text';
     } else if (type === 'slots') {
       const plan = Array.isArray(s?.plan) ? s.plan : [];
-      if (plan.length < 1 || plan.length > 3) errors.push(`${n}: choose between 1 and 3 time slots.`);
+      if (plan.length < 1 || plan.length > 12) errors.push(`${n}: choose between 1 and 12 time slots.`);
       step.plan = plan.map((p, j) => {
         const day = str(p?.day).toUpperCase(); const time = str(p?.time);
         if (!SLOT_DAYS.includes(day)) errors.push(`${n}, slot ${j + 1}: pick a day.`);

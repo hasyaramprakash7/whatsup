@@ -310,3 +310,20 @@ test('a saved area that matches no project (the "Lucknow" case) is dropped', asy
   assert.doesNotMatch(r.map((m) => m.text).join(' '), /Lucknow/);
   assert.equal(c.state.area, undefined);
 });
+
+test('booking times every 2 hours: the customer gets a list of the next 10 times, and a tap books it', async () => {
+  const tenant = structuredClone(TENANT);
+  const visit = tenant.flow.steps.find((s) => s.type === 'slots');
+  visit.plan = ['09:00', '11:00', '13:00', '15:00', '17:00', '19:00'].map((time) => ({ day: 'DAILY', time }));
+  const c = newChat({ language: 'en', tenant });
+  await c.text('hi');
+  const r = await toTimeStep(c);
+  const last = r.at(-1);
+  assert.equal(last.kind, 'list', 'more than 3 times: a WhatsApp list');
+  assert.equal(last.options.length, 10);
+  assert.ok(last.options.every((o) => /^SLOT_\d+$/.test(o.id)));
+  const gaps = last.options.slice(0, 5).map((o, k, a) => (k ? (Number(o.id.slice(5)) - Number(a[k - 1].id.slice(5))) / 36e5 : 2));
+  assert.deepEqual(gaps, [2, 2, 2, 2, 2], '2 hours apart');
+  await c.choose(last.options[3].title);
+  assert.ok(c.lead.bookedAt, 'booked');
+});

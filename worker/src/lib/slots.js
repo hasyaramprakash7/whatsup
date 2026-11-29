@@ -85,23 +85,24 @@ function formatSlotLong(at, lang = 'en') {
 /**
  * The next visit slots as WhatsApp buttons: { id: 'SLOT_<epoch ms>', title, at }.
  * Walks forward day by day from tomorrow and takes every plan rule that matches the day
- * ('TOMORROW' only matches tomorrow), skipping duplicates, until `count` slots are found.
+ * ('TOMORROW' only matches tomorrow, 'DAILY' every day, 'WEEKDAYS' Monday–Saturday), skipping duplicates, until `count`
+ * slots are found — within the next week (further only while fewer than 3 are found).
  */
 function buildVisitSlots(now = new Date(), count = 3, plan = DEFAULT_PLAN, lang = 'en') {
   const rules = (Array.isArray(plan) && plan.length ? plan : DEFAULT_PLAN).map((r) => {
     const [hour, minute] = String(r.time || '11:00').split(':').map(Number);
     return { day: String(r.day || '').toUpperCase(), hour: hour || 0, minute: minute || 0 };
   });
-  count = Math.min(count, rules.length) || 1;
+  count = Math.max(1, Math.min(count, 10));
   const today = toLocal(now);
   const [y, m, d] = [today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()];
   const slots = [];
 
-  for (let i = 1; slots.length < count && i <= 21; i++) {
+  for (let i = 1; slots.length < count && i <= 21 && (i <= 7 || slots.length < 3); i++) {
     const weekday = toLocal(fromLocal(y, m, d + i)).getUTCDay();
     for (const r of rules) {
       if (slots.length >= count) break;
-      const matches = r.day === 'TOMORROW' ? i === 1 : WEEKDAY_INDEX[r.day] === weekday;
+      const matches = r.day === 'TOMORROW' ? i === 1 : r.day === 'DAILY' ? true : r.day === 'WEEKDAYS' ? weekday !== 0 : WEEKDAY_INDEX[r.day] === weekday;
       if (!matches) continue;
       const at = fromLocal(y, m, d + i, r.hour, r.minute);
       if (!slots.some((x) => x.getTime() === at.getTime())) slots.push(at);

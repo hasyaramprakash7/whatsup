@@ -1070,3 +1070,9 @@ i.k-booking { background: var(--brand); } i.k-reminder { background: var(--accen
   .sched-count { display: none; }
   .sched-cell { padding: 4px; }
 }
+
+.sched-hour.free { padding-top: 4px; }
+.sched-hour.free .sched-hour-t { padding-top: 6px; color: var(--faint); }
+.sched-free { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 6px 0 10px; border-radius: var(--radius-sm); border: 1px dashed var(--border); color: var(--faint); font-size: 13px; }
+.sched-free .btn { opacity: .7; }
+.sched-free:hover .btn { opacity: 1; }

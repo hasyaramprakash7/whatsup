@@ -1779,9 +1779,10 @@
     for (const it of list) (hours[new Date(it.at).getHours()] ||= []).push(it);
     const hourLabel = (h) => new Date(y, m - 1, d, h).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     el.innerHTML = `<div class="card-head"><span class="section-icon">${icon('calendar')}</span><div><h2>${esc(date.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' }))}</h2>
-        <p>${list.length ? `${list.length} scheduled — ${list.filter((x) => x.kind === 'booking').length} booking(s), ${list.filter((x) => x.kind === 'reminder').length} follow-up(s)` : 'Nothing scheduled. Drag a customer here, or use “Schedule” in the list.'}</p></div></div>
-      ${list.length ? `<div class="sched-hours">${Object.keys(hours).map(Number).sort((a, b) => a - b).map((h) => `<div class="sched-hour"><div class="sched-hour-t">${esc(hourLabel(h))}</div><div class="sched-hour-list">
-        ${hours[h].map((it) => `<div class="sched-item k-${it.kind}">
+        <p>${list.length ? `${list.length} scheduled — ${list.filter((x) => x.kind === 'booking').length} booking(s), ${list.filter((x) => x.kind === 'reminder').length} follow-up(s).` : 'Nothing scheduled yet.'} Tap “Add” on a free hour to schedule someone then.</p></div></div>
+      <div class="sched-hours">${[...new Set([...Array.from({ length: 14 }, (_, k) => k + 8), ...Object.keys(hours).map(Number)])].sort((a, b) => a - b).map((h) => `<div class="sched-hour ${hours[h] ? '' : 'free'}"><div class="sched-hour-t">${esc(hourLabel(h))}</div><div class="sched-hour-list">
+        ${hours[h] ? '' : `<div class="sched-free"><span>Free</span><button class="btn sm ghost" data-add-hour="${h}" title="Schedule a customer at ${esc(hourLabel(h))}">${icon('plus', 'sm')}Add</button></div>`}
+        ${(hours[h] || []).map((it) => `<div class="sched-item k-${it.kind}">
           <span class="sched-time">${esc(timeLabel(it.at))}</span>
           <div class="person">${avatar(it.lead.name, it.lead.phone)}<div><strong>${esc(displayName(it.lead))}</strong><small>${esc(fmtPhone(it.lead.phone))}</small></div></div>
           <span class="pill ${it.kind === 'booking' ? 'd-READ' : 'plain'}">${it.kind === 'booking' ? 'Booking' : 'Follow-up'}</span>
@@ -1789,8 +1790,9 @@
           ${isAgent() ? '' : `<span class="sched-who" title="Handled by">${icon('user', 'sm')}${esc(memberName(it.lead.assignedTo))}</span>`}
           <span class="sched-acts"><a class="btn sm" href="#/inbox/${esc(it.lead.phone)}">${icon('chat', 'sm')}Chat</a>
             ${it.kind === 'reminder' ? `<button class="btn sm" data-edit="${esc(it.lead.phone)}">Change</button><button class="btn sm" data-done="${esc(it.lead.phone)}" title="Done: remove this reminder">${icon('check', 'sm')}Done</button>` : `<button class="btn sm" data-edit="${esc(it.lead.phone)}" title="Add a follow-up reminder">${icon('bell', 'sm')}Remind</button>`}</span>
-        </div>`).join('')}</div></div>`).join('')}</div>` : ''}`;
+        </div>`).join('')}</div></div>`).join('')}</div>`;
     hydrateIcons(el);
+    $$('[data-add-hour]', el).forEach((b) => b.addEventListener('click', () => pickScheduleLead(schState.day, `${String(b.dataset.addHour).padStart(2, '0')}:00`)));
     const leadOf = (p) => list.find((x) => x.lead.phone === p)?.lead;
     $$('[data-edit]', el).forEach((b) => b.addEventListener('click', () => openScheduleForm(leadOf(b.dataset.edit), { day: schState.day })));
     $$('[data-done]', el).forEach((b) => b.addEventListener('click', () => clearSchedule(b.dataset.done)));
@@ -1826,12 +1828,26 @@
     });
     $$('[data-sch]', el).forEach((b) => b.addEventListener('click', () => openScheduleForm(schState.leads.find((l) => l.phone === b.dataset.sch))));
   }
+  /** A free hour: choose the customer, then the form opens at that date and time. */
+  function pickScheduleLead(day, time) {
+    const row = (l) => `<button type="button" class="sched-lead" data-pick="${esc(l.phone)}" style="width:100%;background:none;border:0;border-bottom:1px solid var(--border);text-align:left;font:inherit;color:inherit">${avatar(l.name, l.phone)}<span class="sched-lead-t"><strong>${esc(displayName(l))}</strong><small>${esc(fmtPhone(l.phone))}${isAgent() ? '' : ` · ${esc(memberName(l.assignedTo))}`}</small></span></button>`;
+    modal(`<div class="card-head"><span class="section-icon">${icon('clock')}</span><div><h2>Who at ${esc(new Date(`${day}T${time}`).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}?</h2><p>Choose a customer.</p></div></div>
+      <div class="card-body" style="display:grid;gap:10px"><div class="search">${icon('search', 'sm')}<input class="input" id="pick-q" placeholder="Search customers" /></div>
+      <div id="pick-list" style="max-height:50vh;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-sm)">${schState.leads.map(row).join('')}</div></div>
+      <div class="modal-foot"><button class="btn" data-close>Cancel</button></div>`, {
+      onMount: (el, close) => {
+        const wire = () => $$('[data-pick]', el).forEach((b) => b.addEventListener('click', () => { close(); openScheduleForm(schState.leads.find((l) => l.phone === b.dataset.pick), { day, time }); }));
+        wire();
+        el.querySelector('#pick-q').addEventListener('input', debounce((e) => { const q = e.target.value.trim().toLowerCase(); el.querySelector('#pick-list').innerHTML = schState.leads.filter((l) => `${l.name || ''} ${l.phone}`.toLowerCase().includes(q)).map(row).join('') || '<div class="empty" style="padding:16px"><p>Nobody matches.</p></div>'; wire(); }, 150));
+      },
+    });
+  }
   /** Set / change a follow-up: date, time, what to do, and (owners) who does it. */
-  function openScheduleForm(lead, { day } = {}) {
+  function openScheduleForm(lead, { day, time } = {}) {
     if (!lead) return;
     const at = lead.followUpAt ? new Date(lead.followUpAt) : null;
     const dayVal = day || (at ? dayKey(at) : dayKey(new Date(Date.now() + 864e5)));
-    const timeVal = at && (!day || dayKey(at) === day) ? `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '10:00';
+    const timeVal = time || (at && (!day || dayKey(at) === day) ? `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '10:00');
     modal(`<div class="card-head"><span class="section-icon">${icon('bell')}</span><div><h2>Follow up with ${esc(displayName(lead))}</h2><p>${esc(fmtPhone(lead.phone))}${lead.bookedAt ? ` · booked for ${esc(bookedLabel(lead))}` : ''}</p></div></div>
       <form class="card-body" id="sch-form" style="display:grid;gap:12px">
         <div class="row wrap" style="gap:10px"><label class="field" style="margin:0;flex:1"><span>Date</span><input class="input" type="date" name="day" value="${dayVal}" required /></label>
@@ -2432,7 +2448,7 @@
     finish: { label: 'Finish', icon: 'flag', hint: 'Confirm & alert your team' },
   };
   const INPUTS = [['text', 'Any text'], ['name', 'Name'], ['email', 'Email'], ['phone', 'Phone number'], ['number', 'Number'], ['date', 'Date'], ['location', 'Location — "Send location" button, area name or pincode'], ['file', 'File upload — resume / document (PDF, Word or photo)']];
-  const DAYS = [['TOMORROW', 'Tomorrow'], ['MON', 'Monday'], ['TUE', 'Tuesday'], ['WED', 'Wednesday'], ['THU', 'Thursday'], ['FRI', 'Friday'], ['SAT', 'Saturday'], ['SUN', 'Sunday']];
+  const DAYS = [['DAILY', 'Every day'], ['WEEKDAYS', 'Mon – Sat'], ['TOMORROW', 'Tomorrow'], ['MON', 'Monday'], ['TUE', 'Tuesday'], ['WED', 'Wednesday'], ['THU', 'Thursday'], ['FRI', 'Friday'], ['SAT', 'Saturday'], ['SUN', 'Sunday']];
   const MESSAGE_LABELS = {
     completed: ['After the flow is finished', 'Reply to later messages (when the AI is off or can’t answer).'],
     nudge: ['When they type instead of tapping', 'Sent before the question is asked again (twice at most).'],
@@ -2605,12 +2621,13 @@
         ${saves()}`;
     } else if (s.type === 'slots') {
       body = `${ta(`${p}.text`, 'Question', 1024)}
-        <div class="field"><span>Time slots</span><span class="hint">Real dates are filled in automatically, e.g. "Sat 28 Nov, 4 PM". Up to 3.</span></div>
+        <div class="field"><span>Time slots</span><span class="hint">Real dates are filled in automatically, e.g. "Sat 28 Nov, 4 PM". Up to 12; the customer sees the next 10 upcoming times (more than 3 come as a list).</span></div>
         <div class="option-rows">${s.plan.map((x, j) => `<div class="slot-row"><span class="num">${j + 1}</span>
           <select data-path="${p}.plan.${j}.day" aria-label="Day">${DAYS.map(([v, l]) => `<option value="${v}" ${x.day === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
           <input class="input" type="time" data-path="${p}.plan.${j}.time" value="${esc(x.time)}" aria-label="Time" />
           <button type="button" class="btn icon sm ghost danger" data-remove-slot="${i}.${j}" aria-label="Remove slot" ${s.plan.length <= 1 ? 'disabled' : ''}>${icon('trash', 'sm')}</button></div>`).join('')}</div>
-        <button type="button" class="btn sm" data-add-slot="${i}" style="align-self:flex-start" ${s.plan.length >= 3 ? 'disabled' : ''}>${icon('plus', 'sm')}Add slot</button>
+        <button type="button" class="btn sm" data-add-slot="${i}" style="align-self:flex-start" ${s.plan.length >= 12 ? 'disabled' : ''}>${icon('plus', 'sm')}Add slot</button>
+        <button type="button" class="btn sm" data-fill-slots="${i}" style="align-self:flex-start" title="Every day: 9 AM, 11 AM, 1 PM, 3 PM, 5 PM, 7 PM">${icon('clock', 'sm')}Every 2 hours, every day</button>
         ${saves()}`;
     } else if (s.type === 'send') {
       const cats = [...new Set(state.catalog.map((x) => x.category).filter(Boolean))];
@@ -2738,6 +2755,7 @@
     }
     if (t.dataset.addOpt) { const s = d.steps[Number(t.dataset.addOpt)]; s.options.push({ id: `OPT_${rid().toUpperCase()}`, title: `Option ${s.options.length + 1}`, label: `Option ${s.options.length + 1}`, description: '' }); markBuilderDirty(); rerenderSteps(); return; }
     if (t.dataset.removeOpt) { const [i, j] = t.dataset.removeOpt.split('.').map(Number); d.steps[i].options.splice(j, 1); markBuilderDirty(); rerenderSteps(); return; }
+    if (t.dataset.fillSlots) { d.steps[Number(t.dataset.fillSlots)].plan = ['09:00', '11:00', '13:00', '15:00', '17:00', '19:00'].map((time) => ({ day: 'DAILY', time })); markBuilderDirty(); rerenderSteps(); return; }
     if (t.dataset.addSlot) { d.steps[Number(t.dataset.addSlot)].plan.push({ day: 'SAT', time: '11:00' }); markBuilderDirty(); rerenderSteps(); return; }
     if (t.dataset.removeSlot) { const [i, j] = t.dataset.removeSlot.split('.').map(Number); d.steps[i].plan.splice(j, 1); markBuilderDirty(); rerenderSteps(); return; }
     if (t.id === 'b-discard') { state.builder = null; renderBuilder(); return; }
@@ -2763,18 +2781,19 @@
   /** Same slot logic as the server, in the browser's time zone, for the preview only. */
   function previewSlots(plan) {
     const out = []; const now = new Date(); const idx = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
-    for (let i = 1; out.length < plan.length && i <= 21; i++) {
+    const want = Math.min(10, Math.max(1, plan.length * 7));
+    for (let i = 1; out.length < want && i <= 21 && (i <= 7 || out.length < 3); i++) {
       const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
       for (const r of plan) {
-        if (out.length >= plan.length) break;
-        if (r.day === 'TOMORROW' ? i !== 1 : idx[r.day] !== day.getDay()) continue;
+        if (out.length >= want) break;
+        if (r.day === 'TOMORROW' ? i !== 1 : r.day === 'DAILY' ? false : r.day === 'WEEKDAYS' ? day.getDay() === 0 : idx[r.day] !== day.getDay()) continue;
         const [h, m] = String(r.time || '11:00').split(':').map(Number);
         const at = new Date(day); at.setHours(h || 0, m || 0, 0, 0);
         if (!out.some((x) => x.getTime() === at.getTime())) out.push(at);
       }
     }
     const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    return out.sort((a, b) => a - b).map((at) => { const t = at.toLocaleTimeString([], { hour: 'numeric', minute: at.getMinutes() ? '2-digit' : undefined }); return sameDay(at, tomorrow) ? `Tomorrow, ${t}` : `${at.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}, ${t}`; });
+    return out.sort((a, b) => a - b).map((at) => { const t = at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); return sameDay(at, tomorrow) ? `Tomorrow, ${t}` : `${at.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}, ${t}`; });
   }
   const SAMPLE = { name: 'Priya Sharma', email: 'priya@example.com', phone: '+91 98765 43210', number: '29', date: '15 Dec', text: 'I would like to know more.', location: '📍 Kokapet, Hyderabad 500075', file: '📄 Priya_Sharma_Resume.pdf' };
   function renderFlowPreview() {
@@ -2810,7 +2829,7 @@
         const a = s.input === 'location' && areas.length ? areas[0] : SAMPLE[s.input] || SAMPLE.text; html.push(user(a, false));
         vars[s.field] = a; if (s.input === 'name') vars.name = a; s = after(s);
       } else if (s.type === 'slots') {
-        const sl = previewSlots(s.plan); html.push(bot('buttons', fill(s.text), { buttons: sl })); html.push(user(sl[0] || ''));
+        const sl = previewSlots(s.plan); html.push(sl.length > 3 ? bot('list', fill(s.text), { header: fill(s.label || ''), button: 'Choose a time', rows: sl.map((title) => ({ title })) }) : bot('buttons', fill(s.text), { buttons: sl })); html.push(user(sl[0] || ''));
         vars[s.field] = sl[0] || ''; s = after(s);
       } else if (s.type === 'send') {
         if (s.kind === 'document') html.push(p.documentUrl ? bot('document', fill(s.text), { filename: `${p.documentName || vars.business}.pdf`, link: p.documentUrl }) : label('No PDF uploaded — step skipped'));

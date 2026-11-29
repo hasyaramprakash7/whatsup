@@ -470,7 +470,14 @@ export class Conversation {
       return this.bot.buttons(this.phone, text, step.options.map((o) => ({ id: o.id, title: o.title })), photo);
     }
     if (step.type === 'slots') {
-      const slots = buildVisitSlots(new Date(), 3, step.plan, this.lang);
+      const slots = buildVisitSlots(new Date(), 10, step.plan, this.lang);
+      // More than 3 times: a WhatsApp list (up to 10), each with the full date underneath.
+      if (slots.length > 3) {
+        return this.bot.list(this.phone, {
+          header: this.t(step.label || this.U.listHeader).slice(0, 60), body: text, button: this.t(this.U.listButton),
+          sections: [{ title: this.t(this.U.listSection), rows: slots.map((s) => ({ id: s.id, title: s.title.slice(0, 24), description: formatSlotLong(s.at, this.lang).slice(0, 72) })) }],
+        });
+      }
       return this.bot.buttons(this.phone, text, slots.map((s) => ({ id: s.id, title: s.title })));
     }
     if (step.type === 'question' && step.input === 'location') {
@@ -719,7 +726,7 @@ export class Conversation {
   pendingFor(step) {
     step = this.L(step);
     if (step.type === 'choice') return { question: this.t(step.text), options: step.options.map((o) => ({ id: o.id, title: o.title })) };
-    if (step.type === 'slots') return { slots: true, question: this.t(step.text), options: buildVisitSlots(new Date(), 3, step.plan, this.lang).map((s) => ({ id: s.id, title: s.title })) };
+    if (step.type === 'slots') return { slots: true, question: this.t(step.text), options: buildVisitSlots(new Date(), 10, step.plan, this.lang).map((s) => ({ id: s.id, title: s.title })) };
     if (step.input === 'location') return { question: this.t(step.text), options: areasOf(this._catalog || []).map((a) => ({ id: `AREA_${a.key}`, title: [a.name, ...a.pincodes].join(' ') })) };
     return { question: this.t(step.text), options: [] };
   }

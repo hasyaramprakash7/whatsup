@@ -22,8 +22,9 @@ export const DEFAULT_MESSAGES = Object.freeze({
   error: 'We hit a small snag. Please reply *Hi* to restart, or our team will reach out shortly.',
 });
 
-const WEEKEND = [{ day: 'TOMORROW', time: '11:00' }, { day: 'SAT', time: '16:00' }, { day: 'SUN', time: '11:00' }];
-const WORKDAYS = [{ day: 'TOMORROW', time: '10:00' }, { day: 'TOMORROW', time: '16:00' }, { day: 'SAT', time: '11:00' }];
+// Booking times: six a day, 2 hours apart (9 AM – 7 PM, inside the default visiting hours); the bot offers the next 10.
+const WEEKEND = ['09:00', '11:00', '13:00', '15:00', '17:00', '19:00'].map((time) => ({ day: 'DAILY', time }));
+const WORKDAYS = ['09:00', '11:00', '13:00', '15:00', '17:00', '19:00'].map((time) => ({ day: 'WEEKDAYS', time }));
 
 export const TEMPLATES = [
   {
@@ -88,7 +89,7 @@ export const TEMPLATES = [
       steps: [
         choice('want', 'request', 'Request', 'Welcome to *{business}*! 🍽️ How can we help you today?', [['OPT_TABLE', 'Book a table'], ['OPT_MENU', 'See the menu', 'Menu', '', 'menu'], ['OPT_PARTY', 'Party / event']], { setStatus: 'ENGAGED' }),
         choice('guests', 'guests', 'Guests', 'How many guests?', [['OPT_2', '2 people', '2'], ['OPT_4', '3–4 people', '3–4'], ['OPT_6', '5–8 people', '5–8'], ['OPT_9', '9 or more', '9+']], { setStatus: 'QUALIFIED' }),
-        slots('time', 'booking', 'Booking time', 'When would you like to come?', [{ day: 'TOMORROW', time: '13:00' }, { day: 'TOMORROW', time: '20:00' }, { day: 'SAT', time: '20:00' }]),
+        slots('time', 'booking', 'Booking time', 'When would you like to come?', ['11:00', '13:00', '15:00', '17:00', '19:00'].map((time) => ({ day: 'DAILY', time }))),
         question('who', 'guest_name', 'Name on booking', 'Whose name should we put the table under?', 'name'),
         finish('done', '✅ *Table booked!*\n\n• *Name:* {guest_name}\n• *Guests:* {guests}\n• *Time:* {booking}\n• *Address:* {address}\n\nWe look forward to hosting you!'),
         send('menu', 'document', 'Here is our menu 📖. Reply *Hi* any time to book a table.', { next: 'END' }),
