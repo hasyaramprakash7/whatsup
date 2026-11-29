@@ -1,4 +1,4 @@
-# Agent Desk — WhatsApp agent for any business (Cloudflare)
+# Bluxury WhatsApp AI — Cloudflare Worker
 
 One Cloudflare Worker runs everything: the dashboard, the API, the Meta webhook and live updates.
 
@@ -42,15 +42,6 @@ Open http://localhost:8787 and sign in with `ADMIN_API_KEY`. Workers AI always r
    `npx wrangler secret put ADMIN_API_KEY`, `TOKEN_ENCRYPTION_KEY`, `WHATSAPP_VERIFY_TOKEN`, `META_APP_SECRET`
 4. `npx wrangler deploy` → note the `https://whatsapp-agent.<your-subdomain>.workers.dev` URL.
 5. In Meta → WhatsApp → Configuration, set the webhook to `https://…workers.dev/webhook` with your verify token, and subscribe to `messages`.
-
-### Move data from the old Node/MongoDB app
-
-```powershell
-$env:MONGO_URI="mongodb://127.0.0.1:27017/whatsapp_realestate"; $env:TOKEN_ENCRYPTION_KEY="<same as the Worker secret>"; node scripts/migrate-from-mongo.mjs migration.sql
-npx wrangler d1 execute whatsapp-agent --remote --file migration.sql
-```
-
-Businesses keep their dashboard API keys; their Bot Studio texts become a real-estate flow. Delete `migration.sql` afterwards (it contains encrypted tokens).
 
 ## Settings (`wrangler.jsonc` → `vars`)
 
