@@ -24,7 +24,8 @@ export class BusinessHub extends DurableObject {
     this.ctx.acceptWebSocket(pair[1]);
     // An agent's dashboard: only that agent's leads (set by /ws from the signed ticket, never by the browser).
     const member = request.headers.get('X-Agent-Member');
-    if (member) pair[1].serializeAttachment({ member });
+    const who = request.headers.get('X-Team-Member');
+    if (member || who) pair[1].serializeAttachment({ member, who });
     pair[1].send(JSON.stringify({ event: 'hello', data: { at: new Date().toISOString() } }));
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -33,7 +34,9 @@ export class BusinessHub extends DurableObject {
     const frame = JSON.stringify({ event, data });
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        const member = ws.deserializeAttachment()?.member;
+        const { member, who } = ws.deserializeAttachment() || {};
+        // Someone removed from the team: their dashboard is told, then its live connection is closed.
+        if (event === 'team:update' && data?.action === 'removed' && who && data.memberId === who) { ws.send(frame); ws.close(4001, 'removed'); continue; }
         if (!member) { ws.send(frame); continue; }
         const out = agentFrame(event, data, member);
         if (out) ws.send(out);

@@ -153,3 +153,10 @@ test('every 10 minutes: customers who wrote and have nobody are given out; impor
   db.exec(`UPDATE tenants SET team = '{"mode":"off"}'`); lead('915');
   assert.equal(await shareEverywhere(env), 0, 'by hand only: left for the owner');
 });
+
+test('team changes reach dashboards live: owners see all; an agent hears only about themself', () => {
+  const removed = { action: 'removed', memberId: 'ravi', name: 'Ravi' };
+  assert.equal(JSON.parse(agentFrame('team:update', removed, 'ravi')).data.action, 'removed', 'Ravi is told (then signed out)');
+  assert.equal(agentFrame('team:update', removed, 'priya'), null, 'other agents are not told about the team');
+  assert.equal(JSON.parse(agentFrame('team:update', { action: 'available', memberId: 'priya', available: false }, 'priya')).data.available, false);
+});

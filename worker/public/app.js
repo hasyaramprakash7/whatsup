@@ -915,9 +915,14 @@
       else if (msg.event === 'lead:update') onLeadUpdate(msg.data.lead);
       else if (msg.event === 'lead:removed') onLeadRemoved(msg.data);
       else if (msg.event === 'leads:assigned') onLeadsAssigned();
+      else if (msg.event === 'team:update') onTeamUpdate(msg.data);
       else if (msg.event === 'alert') onLiveAlert(msg.data);
     };
-    ws.onclose = () => { clearInterval(live.ping); retryLater(); };
+    ws.onclose = (e) => {
+      clearInterval(live.ping);
+      if (e.code === 4001) { if (state.live === live) signOut('You were removed from this team. Ask the owner for a new key.'); return; }
+      retryLater();
+    };
   }
 
   function onLiveMessage({ message, lead }) {
@@ -990,6 +995,28 @@
     if (state.route.page === 'overview') refreshOverview();
     loadTeam();
   }
+  /**
+   * Someone was added, removed, or went away / came back. Owners: the team page, the "given to" pickers and the
+   * filters update at once. The person themself: their Away switch follows, or they are signed out when removed.
+   */
+  let teamTimer = null;
+  function onTeamUpdate(d = {}) {
+    const mine = d.memberId && d.memberId === state.auth?.memberId;
+    if (mine && d.action === 'removed') { signOut('You were removed from this team. Ask the owner for a new key.'); return; }
+    if (mine && d.action === 'available') state.drawAvailable?.(d.available !== false);
+    if (isAgent()) return;
+    if (!mine) toast(d.action === 'added' ? `${d.name} joined the team` : d.action === 'removed' ? `${d.name} was removed` : `${d.name} is ${d.available === false ? 'away' : 'available'}`,
+      d.action === 'removed' ? 'Their leads were moved to the others.' : d.action === 'added' ? 'New leads can go to them.' : '', { timeout: 4000 });
+    clearTimeout(teamTimer);
+    teamTimer = setTimeout(async () => {
+      await loadTeam();
+      const p = state.route.page;
+      if (p === 'team') renderTeam();
+      else if (p === 'leads') refreshLeads();
+      else if (p === 'overview') refreshOverview();
+      else if (p === 'inbox' && state.inbox) { renderChatList(); if (state.inbox.active) renderConvHead(); }
+    }, 300);
+  }
   function onLeadUpdate(lead) {
     if (!lead || String(lead.tenantId) !== String(state.tenantId)) return;
     const ib = state.inbox;
@@ -1038,7 +1065,7 @@
         <a href="#" id="me-available" title="Tap to switch. Away: you get no new leads (your own leads stay yours)"></a>`;
       $$('#nav a').forEach((a) => a.addEventListener('click', () => $('#shell').classList.remove('nav-open')));
       const drawAvailable = (on) => { const a = $('#me-available'); if (!a) return; a.dataset.on = on ? '1' : ''; a.innerHTML = `${icon(on ? 'check' : 'pause')}<span>${on ? 'Available for new leads' : 'Away — no new leads'}</span>`; };
-      drawAvailable(true);
+      drawAvailable(true); state.drawAvailable = drawAvailable;
       api('GET', '/me').then((r) => drawAvailable(r.available !== false)).catch(() => {});
       $('#me-available').addEventListener('click', async (e) => {
         e.preventDefault();

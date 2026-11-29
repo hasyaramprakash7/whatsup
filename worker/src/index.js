@@ -260,12 +260,13 @@ app.get('/ws', async (c) => {
   const ticket = isId(tenantId) ? await verifyWsTicket(c.env, c.req.query('ticket'), tenantId) : false;
   if (!ticket) return c.text('Unauthorized', 401);
   // An agent's ticket names them: the hub then sends that dashboard only their own leads.
-  const headers = new Headers(c.req.raw.headers); headers.delete('X-Agent-Member');
+  const headers = new Headers(c.req.raw.headers); headers.delete('X-Agent-Member'); headers.delete('X-Team-Member');
   if (ticket.member) headers.set('X-Agent-Member', ticket.member);
+  if (ticket.who) headers.set('X-Team-Member', ticket.who);
   return c.env.HUB.get(c.env.HUB.idFromName(tenantId)).fetch(new Request(c.req.raw, { headers }));
 });
 /** One-minute pass for the live-updates connection, so the API key never appears in a URL or log. */
-app.post('/api/ws-ticket/:tid', tenantAccess(), async (c) => c.json({ success: true, ticket: await signWsTicket(c.env, c.req.param('tid'), 60, onlyFor(c.get('auth'))) }));
+app.post('/api/ws-ticket/:tid', tenantAccess(), async (c) => c.json({ success: true, ticket: await signWsTicket(c.env, c.req.param('tid'), 60, onlyFor(c.get('auth')), c.get('auth').memberId || null) }));
 
 // ---------------- businesses (tenants) ----------------
 const templateSummaries = () => TEMPLATES.map(({ key, name, description, icon }) => ({ key, name, description, icon, itemFields: ITEM_FIELDS[key] || ITEM_FIELDS.general }));
@@ -1053,6 +1054,10 @@ const teamScope = async (c, next) => {
   return fail(c, 403, 'You do not have access to this business.');
 };
 const scopeTenant = (c) => (c.req.param('scope') === 'admin' ? null : c.req.param('scope'));
+/** Every open dashboard of the business hears about a team change at once (team page, "given to" pickers, filters). */
+const teamChanged = (env, tenantId, action, member) => (tenantId
+  ? publish(env, tenantId, 'team:update', { action, memberId: member.id, name: member.name, role: member.role, available: member.available }).catch(() => {})
+  : null);
 app.get('/api/team/:scope', teamScope, async (c) => {
   const tid = scopeTenant(c);
   const t = tid ? await getTenant(c.env, tid) : null;
@@ -1067,6 +1072,7 @@ app.patch('/api/team/:scope/:id', teamScope, async (c) => {
   const { available } = await c.req.json().catch(() => ({}));
   if (typeof available !== 'boolean') return fail(c, 400, 'Send { "available": true | false }.');
   await setAvailable(c.env, m.id, available);
+  await teamChanged(c.env, m.tenant_id, 'available', { ...m, available });
   return c.json({ success: true });
 });
 /** Yourself away / back (agents use this from their own dashboard). */
@@ -1076,6 +1082,8 @@ app.post('/api/me/available', async (c) => {
   const { available } = await c.req.json().catch(() => ({}));
   if (typeof available !== 'boolean') return fail(c, 400, 'Send { "available": true | false }.');
   await setAvailable(c.env, id, available);
+  const me = await getMember(c.env, id);
+  if (me) await teamChanged(c.env, me.tenant_id, 'available', { ...me, available });
   return c.json({ success: true, available });
 });
 app.get('/api/me', async (c) => {
@@ -1087,6 +1095,7 @@ app.post('/api/team/:scope', teamScope, async (c) => {
   const name = String(b.name || '').trim(); const role = ROLES.includes(b.role) ? b.role : 'agent';
   if (!name || name.length > 60) return fail(c, 400, 'Name: 1–60 characters.');
   const { key, member } = await createMember(c.env, { tenantId: scopeTenant(c), name, role, createdBy: c.get('auth').memberName || null });
+  await teamChanged(c.env, scopeTenant(c), 'added', { ...member, available: true });
   return c.json({ success: true, key, member });
 });
 app.delete('/api/team/:scope/:id', teamScope, async (c) => {
@@ -1097,6 +1106,9 @@ app.delete('/api/team/:scope/:id', teamScope, async (c) => {
   // Their leads are never left with nobody: back to the owners, then shared out to the other agents if sharing is on.
   const tenant = m.tenant_id ? await getTenant(c.env, m.tenant_id) : null;
   const moved = tenant ? await releaseMember(c.env, tenant, m.id) : { released: 0, shared: 0 };
+  // Everyone's dashboard updates; the removed person's own dashboard is signed out and its live connection closed.
+  await c.env.DB.prepare('DELETE FROM push_subscriptions WHERE member_id = ?').bind(m.id).run().catch(() => {}); // their phone stops getting notifications
+  await teamChanged(c.env, m.tenant_id, 'removed', m);
   if (moved.released) await publish(c.env, tenant._id, 'leads:assigned', { count: moved.released });
   return c.json({ success: true, ...moved });
 });
