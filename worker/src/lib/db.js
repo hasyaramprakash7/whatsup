@@ -138,25 +138,23 @@ export async function leadStats(env, tenantId, { only = null } = {}) {
   const nowIsoStr = nowIso();
   const dayAgo = new Date(Date.now() - 864e5).toISOString();
   const mine = only ? ' AND assigned_to = ?' : ''; const m = only ? [only] : [];
-  const [byStatus, byDelivery, upcoming, misc, unassigned] = await env.DB.batch([
+  const [byStatus, byDelivery, upcoming, fresh, unread, reply, unassigned] = await env.DB.batch([
     env.DB.prepare(`SELECT status, COUNT(*) AS n FROM leads WHERE tenant_id = ?${mine} GROUP BY status`).bind(tenantId, ...m),
     env.DB.prepare(`SELECT broadcast_status AS s, COUNT(*) AS n FROM leads WHERE tenant_id = ?${mine} AND broadcast_status IS NOT NULL GROUP BY broadcast_status`).bind(tenantId, ...m),
     env.DB.prepare(`SELECT * FROM leads WHERE tenant_id = ?${mine} AND booked_at >= ? ORDER BY booked_at ASC LIMIT 8`).bind(tenantId, ...m, nowIsoStr),
-    env.DB.prepare(`SELECT
-        SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS newToday,
-        SUM(CASE WHEN unread_count > 0 THEN 1 ELSE 0 END) AS unreadChats,
-        SUM(CASE WHEN bot_paused = 1 AND last_message_direction = 'in' THEN 1 ELSE 0 END) AS needsReply
-      FROM leads WHERE tenant_id = ?${mine}`).bind(dayAgo, tenantId, ...m),
+    // Three counts, each on its own small index (one query over every lead reads them all, every time).
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND created_at >= ?${mine}`).bind(tenantId, dayAgo, ...m),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND unread_count > 0${mine}`).bind(tenantId, ...m),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND bot_paused = 1 AND last_message_direction = 'in'${mine}`).bind(tenantId, ...m),
     env.DB.prepare("SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND status != 'COLD' AND last_inbound_at IS NOT NULL").bind(tenantId),
   ]);
   const status = Object.fromEntries(LEAD_STATUSES.map((s) => [s, 0]));
   for (const r of byStatus.results) status[r.status] = r.n;
   const delivery = { SENT: 0, DELIVERED: 0, READ: 0, FAILED: 0 };
   for (const r of byDelivery.results) delivery[r.s] = r.n;
-  const mm = misc.results[0] || {};
   return {
     total: Object.values(status).reduce((a, b) => a + b, 0), status, delivery,
-    upcoming: upcoming.results.map(rowToLead), newToday: mm.newToday || 0, unreadChats: mm.unreadChats || 0, needsReply: mm.needsReply || 0,
+    upcoming: upcoming.results.map(rowToLead), newToday: fresh.results[0]?.n || 0, unreadChats: unread.results[0]?.n || 0, needsReply: reply.results[0]?.n || 0,
     unassigned: only ? 0 : unassigned.results[0]?.n || 0,
   };
 }

@@ -1023,6 +1023,7 @@
       if (p === 'team') renderTeam();
       else if (p === 'leads') refreshLeads();
       else if (p === 'overview') refreshOverview();
+      else if (p === 'schedule') { drawSchedulePerson(); drawScheduleNames(); }
       else if (p === 'inbox' && state.inbox) { renderChatList(); if (state.inbox.active) renderConvHead(); }
     }, 300);
   }
@@ -1256,7 +1257,9 @@
       } catch (err) { toast('Could not share them out', err.message, { kind: 'error' }); }
     });
   }
-  const refreshOverview = debounce(loadOverview, 600);
+  /** For live events: soon, but at most once per `gap` (counting every lead on every message uses up the database). */
+  const atMost = (fn, gap, soon = 600) => { let last = 0; let timer = null; return () => { if (timer) return; timer = setTimeout(() => { timer = null; last = Date.now(); fn(); }, Math.max(soon, last + gap - Date.now())); }; };
+  const refreshOverview = atMost(() => { if (state.route.page === 'overview' && document.visibilityState === 'visible') loadOverview(); }, 20000);
 
   // ============================================================
   // Inbox
@@ -1604,7 +1607,7 @@
     $('#lead-language').addEventListener('change', (e) => { leadsState.language = e.target.value; leadsState.page = 1; loadLeads(); });
     loadLeads();
   }
-  const refreshLeads = debounce(() => { if ($('#leads-table')) loadLeads(); }, 1500);
+  const refreshLeads = atMost(() => { if ($('#leads-table') && document.visibilityState === 'visible') loadLeads(); }, 15000, 1500);
   async function loadLeads() {
     const q = new URLSearchParams({ page: leadsState.page, limit: 50 });
     if (leadsState.status) q.set('status', leadsState.status);
@@ -1713,7 +1716,7 @@
               <button class="btn sm" id="sch-next" title="Next month">›</button>
               <button class="btn sm" id="sch-today">Today</button>
               <span class="spacer"></span>
-              ${assignFilterSelect(schState.person, 'sch-person').replace('Everyone’s leads', 'Everyone').replace('Not assigned yet', 'Nobody yet')}
+              <span id="sch-person-slot"></span>
               <span class="sched-legend"><i class="k-booking"></i>Booking <i class="k-reminder"></i>Follow-up</span>
             </div>
             <div class="sched-week">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => `<span>${d}</span>`).join('')}</div>
@@ -1726,13 +1729,27 @@
     $('#sch-prev').addEventListener('click', () => move(-1));
     $('#sch-next').addEventListener('click', () => move(1));
     $('#sch-today').addEventListener('click', () => { const n = new Date(); schState.month = new Date(n.getFullYear(), n.getMonth(), 1); schState.day = dayKey(n); loadSchedule(); });
-    $('#sch-person')?.addEventListener('change', (e) => { schState.person = e.target.value; loadSchedule(); loadScheduleLeads(); });
+    drawSchedulePerson();
     $('#sch-search').addEventListener('input', debounce((e) => { schState.search = e.target.value.trim(); loadScheduleLeads(); }, 250));
     $$('#sch-side-tabs .filter').forEach((b) => b.addEventListener('click', () => { schState.side = b.dataset.side; $$('#sch-side-tabs .filter').forEach((x) => x.classList.toggle('active', x === b)); drawScheduleLeads(); }));
-    if (!state.team && !isAgent()) loadTeam().then(() => { if (state.route.page === 'schedule') renderSchedule(); });
+    // The team's names: asked for once. When they can't be loaded the page still works; it never starts over.
+    if (!state.team && !isAgent()) loadTeam().then(() => { if (state.team && $('#sch-grid')) { drawSchedulePerson(); drawScheduleNames(); } });
     loadSchedule(); loadScheduleLeads();
   }
-  const refreshSchedule = debounce(() => { if ($('#sch-grid')) { loadSchedule(); loadScheduleLeads(); } }, 800);
+  /** Owners' "whose schedule" picker (empty until the team is loaded). */
+  function drawSchedulePerson() {
+    const slot = $('#sch-person-slot'); if (!slot) return;
+    slot.innerHTML = assignFilterSelect(schState.person, 'sch-person').replace('Everyone’s leads', 'Everyone').replace('Not assigned yet', 'Nobody yet');
+    $('#sch-person')?.addEventListener('change', (e) => { schState.person = e.target.value; loadSchedule(); loadScheduleLeads(); });
+  }
+  /** The team changed: the names on the list and the chosen day. */
+  function drawScheduleNames() {
+    const el = $('#sch-leads'); if (el) delete el.dataset.sig;
+    drawScheduleLeads(); drawScheduleDay();
+  }
+  const refreshSchedule = atMost(() => { if ($('#sch-grid')) { loadSchedule(); loadScheduleLeads(); } }, 5000, 800);
+  // Back on this tab: catch up on what was skipped while it was hidden.
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'visible' || !state.auth) return; if (state.route.page === 'overview') refreshOverview(); else if (state.route.page === 'leads') refreshLeads(); });
   /** The 6 weeks shown (Monday first). */
   function scheduleRange() {
     const first = schState.month; const start = new Date(first); start.setDate(1 - ((first.getDay() + 6) % 7));

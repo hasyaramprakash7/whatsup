@@ -144,7 +144,8 @@ app.post('/auth/session', async (c) => {
 
 // ---------------- health ----------------
 app.get('/health', async (c) => {
-  try { await c.env.DB.prepare('SELECT 1').first(); return c.json({ status: 'OK', d1: 'up', timestamp: nowIso() }); }
+  // A real row: 'SELECT 1' reads nothing, so it still says OK when the database refuses reads.
+  try { await c.env.DB.prepare('SELECT id FROM tenants LIMIT 1').first(); return c.json({ status: 'OK', d1: 'up', timestamp: nowIso() }); }
   catch { return c.json({ status: 'DEGRADED', d1: 'down', timestamp: nowIso() }, 503); }
 });
 
