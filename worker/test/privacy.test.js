@@ -7,7 +7,8 @@ import { forgetCustomer, applyRetention } from '../src/lib/privacy.js';
 function setupEnv() {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE messages (id TEXT, tenant_id TEXT, phone TEXT, meta TEXT, created_at TEXT);
-    CREATE TABLE leads (tenant_id TEXT, phone TEXT, name TEXT);`);
+    CREATE TABLE leads (tenant_id TEXT, phone TEXT, name TEXT);
+    CREATE TABLE archives (key TEXT, tenant_id TEXT, phone TEXT, first_at TEXT, last_at TEXT, n INTEGER, media TEXT);`);
   const stmt = (sql, args = []) => ({ bind: (...a) => stmt(sql, a), run: async () => ({ meta: { changes: db.prepare(sql).run(...args).changes } }), first: async () => db.prepare(sql).get(...args) ?? null, all: async () => ({ results: db.prepare(sql).all(...args) }) });
   const files = new Set(['inbound/t/aaa.ogg', 'inbound/t/bbb.jpg', 'inbound/t/old.ogg']);
   const forgotten = [];

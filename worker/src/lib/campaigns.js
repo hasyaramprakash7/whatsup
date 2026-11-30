@@ -228,9 +228,8 @@ export async function listCampaigns(env, tenantId, { limit = 30, ids = null } = 
   if (!list.length) return list;
   const q = list.map(() => '?').join(',');
   const [counts, booked] = await Promise.all([
-    env.DB.prepare(`SELECT campaign_id, status, COUNT(*) AS n, SUM(CASE WHEN replied_at IS NOT NULL THEN 1 ELSE 0 END) AS replied
-      FROM campaign_recipients WHERE campaign_id IN (${q}) GROUP BY campaign_id, status`).bind(...list.map((c) => c._id)).all(),
-    env.DB.prepare(`SELECT campaign_id, COUNT(*) AS n FROM leads WHERE tenant_id = ? AND campaign_id IN (${q}) AND booked_at IS NOT NULL GROUP BY campaign_id`)
+    env.DB.prepare(`SELECT campaign_id, status, n, replied FROM campaign_counts WHERE campaign_id IN (${q}) AND n > 0`).bind(...list.map((c) => c._id)).all(),
+    env.DB.prepare(`SELECT campaign_id, COUNT(*) AS n FROM leads WHERE +tenant_id = ? AND campaign_id IN (${q}) AND booked_at IS NOT NULL GROUP BY campaign_id`)
       .bind(tenantId, ...list.map((c) => c._id)).all(),
   ]);
   for (const c of list) {
@@ -311,9 +310,11 @@ export async function refreshMetaLimits(env, { tenants, token, notify, force = f
   const out = [];
   const base = String(env.GRAPH_BASE_URL || 'https://graph.facebook.com').replace(/\/$/, '');
   if (base === 'fake') return out;
-  for (const t of tenants) {
+  // At most 40 businesses a run, any order (one that keeps failing must not hold up the others); the rest in 10 minutes.
+  const due = (t) => { const at = sendingSettings(t).metaCheckedAt; return !at || Date.now() - Date.parse(at) >= 3 * 3600e3; };
+  const list = force ? tenants : tenants.filter(due).sort(() => Math.random() - 0.5).slice(0, 40);
+  for (const t of list) {
     const s = sendingSettings(t);
-    if (!force && s.metaCheckedAt && Date.now() - Date.parse(s.metaCheckedAt) < 3 * 3600e3) continue;
     try {
       const res = await fetch(`${base}/${env.GRAPH_API_VERSION || 'v25.0'}/${t.phoneNumberId}?fields=whatsapp_business_manager_messaging_limit,quality_rating`, {
         headers: { Authorization: `Bearer ${await token(t)}` },

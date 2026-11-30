@@ -1,4 +1,5 @@
 // D1 data layer. API objects keep the same shape the dashboard already uses (_id, camelCase fields).
+import { archivedMessages } from './archive.js';
 import { json, nowIso } from './text.js';
 import { newId, decryptToken } from './crypto.js';
 import { detailPairs, locationLines } from './itemfields.js';
@@ -127,9 +128,14 @@ export async function listLeads(env, tenantId, { page = 1, limit = 50, status = 
   if (status && LEAD_STATUSES.includes(status)) { where.push('status = ?'); vals.push(status); }
   if (search) { where.push('(name LIKE ? OR phone LIKE ?)'); vals.push(`%${search}%`, `%${search.replace(/\D/g, '') || search}%`); }
   const w = where.join(' AND ');
+  const st = LEAD_STATUSES.includes(status) ? status : '';
+  const who = only || (assigned === 'none' ? '' : assigned || null); // lead_counts.who: '' = nobody; null = everyone's
   const [{ results }, count] = await Promise.all([
     env.DB.prepare(`SELECT * FROM leads WHERE ${w} ORDER BY updated_at DESC LIMIT ? OFFSET ?`).bind(...vals, limit, (page - 1) * limit).all(),
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE ${w}`).bind(...vals).first(),
+    search || language
+      ? env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE ${w}`).bind(...vals).first()
+      : env.DB.prepare(`SELECT COALESCE(SUM(n), 0) AS n FROM lead_counts WHERE tenant_id = ? AND kind = 'status'${st ? ' AND value = ?' : ''}${who === null ? '' : ' AND who = ?'}`)
+        .bind(tenantId, ...(st ? [st] : []), ...(who === null ? [] : [who])).first(),
   ]);
   return { data: results.map(rowToLead), total: count.n, page, limit, pages: Math.max(Math.ceil(count.n / limit), 1) };
 }
@@ -138,24 +144,24 @@ export async function leadStats(env, tenantId, { only = null } = {}) {
   const nowIsoStr = nowIso();
   const dayAgo = new Date(Date.now() - 864e5).toISOString();
   const mine = only ? ' AND assigned_to = ?' : ''; const m = only ? [only] : [];
-  const [byStatus, byDelivery, upcoming, fresh, unread, reply, unassigned] = await env.DB.batch([
-    env.DB.prepare(`SELECT status, COUNT(*) AS n FROM leads WHERE tenant_id = ?${mine} GROUP BY status`).bind(tenantId, ...m),
-    env.DB.prepare(`SELECT broadcast_status AS s, COUNT(*) AS n FROM leads WHERE tenant_id = ?${mine} AND broadcast_status IS NOT NULL GROUP BY broadcast_status`).bind(tenantId, ...m),
+  const [counts, upcoming] = await env.DB.batch([
+    // Running totals (lead_counts), not counts over every lead. 'new' is kept per hour: the last 24 hours, whole hours.
+    env.DB.prepare(`SELECT kind, value, SUM(n) AS n FROM lead_counts WHERE tenant_id = ?${only ? ' AND who = ?' : ''}
+      AND kind IN ('status', 'delivery', 'unread', 'reply', 'waiting') GROUP BY kind, value
+      UNION ALL SELECT 'new', '', COALESCE(SUM(n), 0) FROM lead_counts WHERE tenant_id = ? AND kind = 'new' AND value >= ?${only ? ' AND who = ?' : ''}`)
+      .bind(tenantId, ...m, tenantId, dayAgo.slice(0, 13), ...m),
     env.DB.prepare(`SELECT * FROM leads WHERE tenant_id = ?${mine} AND booked_at >= ? ORDER BY booked_at ASC LIMIT 8`).bind(tenantId, ...m, nowIsoStr),
-    // Three counts, each on its own small index (one query over every lead reads them all, every time).
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND created_at >= ?${mine}`).bind(tenantId, dayAgo, ...m),
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND unread_count > 0${mine}`).bind(tenantId, ...m),
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND bot_paused = 1 AND last_message_direction = 'in'${mine}`).bind(tenantId, ...m),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND assigned_to IS NULL AND status != 'COLD' AND last_inbound_at IS NOT NULL").bind(tenantId),
   ]);
+  const of = (kind) => counts.results.filter((r) => r.kind === kind);
+  const sum = (kind) => of(kind).reduce((a, r) => a + r.n, 0);
   const status = Object.fromEntries(LEAD_STATUSES.map((s) => [s, 0]));
-  for (const r of byStatus.results) status[r.status] = r.n;
+  for (const r of of('status')) status[r.value] = r.n;
   const delivery = { SENT: 0, DELIVERED: 0, READ: 0, FAILED: 0 };
-  for (const r of byDelivery.results) delivery[r.s] = r.n;
+  for (const r of of('delivery')) delivery[r.value] = r.n;
   return {
     total: Object.values(status).reduce((a, b) => a + b, 0), status, delivery,
-    upcoming: upcoming.results.map(rowToLead), newToday: fresh.results[0]?.n || 0, unreadChats: unread.results[0]?.n || 0, needsReply: reply.results[0]?.n || 0,
-    unassigned: only ? 0 : unassigned.results[0]?.n || 0,
+    upcoming: upcoming.results.map(rowToLead), newToday: sum('new'), unreadChats: sum('unread'), needsReply: sum('reply'),
+    unassigned: only ? 0 : sum('waiting'),
   };
 }
 
@@ -171,7 +177,7 @@ export async function listChats(env, tenantId, { limit = 30, search = '', unread
   if (before) { where.push('last_message_at < ?'); vals.push(before); }
   const [{ results }, u] = await env.DB.batch([
     env.DB.prepare(`SELECT * FROM leads WHERE ${where.join(' AND ')} ORDER BY last_message_at DESC LIMIT ?`).bind(...vals, limit),
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id = ? AND unread_count > 0${only ? ' AND assigned_to = ?' : ''}`).bind(tenantId, ...(only ? [only] : [])),
+    env.DB.prepare(`SELECT COALESCE(SUM(n), 0) AS n FROM lead_counts WHERE tenant_id = ? AND kind = 'unread'${only ? ' AND who = ?' : ''}`).bind(tenantId, ...(only ? [only] : [])),
   ]);
   return { data: results.map(rowToLead), hasMore: results.length === limit, unreadChats: u.results[0].n };
 }
@@ -195,6 +201,8 @@ export async function listMessages(env, tenantId, phone, { limit = 50, before = 
     ? env.DB.prepare('SELECT * FROM messages WHERE tenant_id = ? AND phone = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?').bind(tenantId, phone, before, limit)
     : env.DB.prepare('SELECT * FROM messages WHERE tenant_id = ? AND phone = ? ORDER BY created_at DESC LIMIT ?').bind(tenantId, phone, limit);
   const { results } = await q.all();
+  // Further back than the database keeps: the chat's archive.
+  if (results.length < limit) results.push(...await archivedMessages(env, tenantId, phone, results.at(-1)?.created_at || before || '9', limit - results.length));
   return { data: results.map(rowToMessage).reverse(), hasMore: results.length === limit };
 }
 

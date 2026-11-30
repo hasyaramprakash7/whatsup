@@ -3,6 +3,7 @@
 //   node scripts/staging-check.mjs smoke        one short conversation — must pass before a live deploy
 //   node scripts/staging-check.mjs load 200     200 customers say "Hi" at the same moment; reports reply times
 //   node scripts/staging-check.mjs flood        one number sends 40 messages in a few seconds; the bot must go quiet
+//   node scripts/staging-check.mjs jobs         backup, archive and clean-up jobs work; the totals answer
 //   node scripts/staging-check.mjs campaign     bulk sending: daily limit, continue later, statuses, reply → project
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -81,6 +82,21 @@ async function load(n) {
   await Promise.all(phones.map((p) => forget(tid, p)));
   if (times.length < n * 0.98 || failed) throw new Error('not every customer got an answer');
   console.log('✅ load test passed');
+}
+
+/** The maintenance jobs (staging has no timer): backup finishes, archive and clean-up run, totals answer. */
+async function jobs() {
+  const tid = await tenantId();
+  let r; for (let i = 0; i < 20; i++) { r = await call('POST', '/api/monitor/run', {}); if (!r.backup || r.backup.error || r.backup.done) break; }
+  for (const k of ['backup', 'archived', 'removed']) if (r[k]?.error) throw new Error(`${k}: ${r[k].error}`);
+  if (!r.backup?.done) throw new Error(`backup did not finish: ${JSON.stringify(r.backup)}`);
+  console.log(`  ✓ backup of ${r.backup.rows} rows; archive and clean-up ran`);
+  const stats = (await call('GET', `/api/leads/${tid}/stats`)).data; const list = await call('GET', `/api/leads/${tid}?limit=1`);
+  if (stats.total !== list.total) throw new Error(`totals differ: ${stats.total} / ${list.total}`);
+  const real = d1(`SELECT COUNT(*) AS n FROM leads WHERE tenant_id='${tid}'`)[0].n;
+  if (stats.total !== real) throw new Error(`Overview says ${stats.total} leads, the database has ${real}`);
+  console.log(`  ✓ totals are exact (${real} leads)`);
+  console.log('✅ staging jobs check passed');
 }
 
 async function flood() {
@@ -181,6 +197,6 @@ async function campaign() {
 
 const [mode = 'smoke', arg] = process.argv.slice(2);
 try {
-  if (mode === 'smoke') await smoke(); else if (mode === 'load') await load(Number(arg) || 200); else if (mode === 'flood') await flood(); else if (mode === 'campaign') await campaign();
+  if (mode === 'smoke') await smoke(); else if (mode === 'load') await load(Number(arg) || 200); else if (mode === 'flood') await flood(); else if (mode === 'campaign') await campaign(); else if (mode === 'jobs') await jobs();
   else throw new Error(`unknown mode ${mode}`);
 } catch (err) { console.error(`❌ staging ${mode} failed: ${err.message}`); process.exit(1); }

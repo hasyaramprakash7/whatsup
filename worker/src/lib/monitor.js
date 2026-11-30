@@ -2,6 +2,7 @@
 // is wrong: customers left without a reply, WhatsApp refusing messages, bot errors, team alerts failing.
 // The same alert is not repeated within an hour. Events (errors) are kept 14 days.
 import { sendPush } from './push.js';
+import { lastBackup } from './backup.js';
 
 const WINDOW_MIN = 30;          // look at the last 30 minutes
 const REPLY_GRACE_MIN = 3;      // a customer message older than this with no answer counts as unanswered
@@ -58,6 +59,14 @@ export async function findProblems(env) {
   const alerts = await env.DB.prepare(`SELECT COUNT(*) AS n, MAX(admin_alert_error) AS error FROM leads WHERE admin_alert_status = 'FAILED' AND admin_alert_at >= ?`).bind(since).first();
   if ((alerts?.n || 0) >= 1) problems.push({ key: 'team_alerts', title: `⚠️ ${alerts.n} team alert(s) failed`, body: String(alerts.error || '').slice(0, 160) });
 
+  // 5) One database holds at most 10 GB: say so while there is still time to make room.
+  const size = (await env.DB.prepare('SELECT 1 AS ok').all()).meta?.size_after || 0;
+  if (size > 7e9) problems.push({ key: 'db_size', title: `⚠️ Database ${(size / 1e9).toFixed(1)} GB of 10 GB`, body: 'Keep messages for a shorter time (RETENTION_DAYS) or split the businesses over more databases.' });
+
+  // 6) The daily backup stopped working.
+  const bk = await lastBackup(env).catch(() => null);
+  if (bk && Date.now() - Date.parse(bk.at) > 50 * 3600e3) problems.push({ key: 'backup', title: '⚠️ No database backup for 2 days', body: `Last one: ${bk.day}. Check the Worker logs for [Backup].` });
+
   return problems;
 }
 
@@ -82,6 +91,8 @@ export async function runMonitor(env) {
     }
   }
   await env.DB.prepare('DELETE FROM events WHERE at < ?').bind(iso(14 * 24 * 3600e3)).run().catch(() => {});
+  // "New today" totals are kept per hour: older hours are never read again.
+  await env.DB.prepare("DELETE FROM lead_counts WHERE kind = 'new' AND value < ?").bind(iso(3 * 24 * 3600e3).slice(0, 13)).run().catch(() => {});
   return { problems, alerted: fresh.map((p) => p.key) };
 }
 

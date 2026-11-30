@@ -15,6 +15,9 @@ import { assignSettings, validateAssign, setAssignee, shareUnassigned, shareEver
 import { scheduleBetween, setFollowUp, dueReminders, validAt } from './lib/schedule.js';
 import { recordEvent, findProblems, runMonitor, dailySummary } from './lib/monitor.js';
 import { forgetCustomer, applyRetention } from './lib/privacy.js';
+import { runBackup, lastBackup } from './lib/backup.js';
+import { archiveOld } from './lib/archive.js';
+import { forwardWebhook, otherCells, FORWARDED } from './lib/cells.js';
 import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth, setAvailable,
   startTwoStep, confirmTwoStep, checkTwoStep, disableTwoStep, signSession, verifySession, audit, recentActivity, describeAction, agentMayDo, managerMayDo } from './lib/team.js';
 import { TEMPLATES, flowFromTemplate, getTemplate, personalizeFlow } from './lib/templates.js';
@@ -202,13 +205,14 @@ app.post('/webhook', async (c) => {
     return tenants.get(pnid);
   };
 
+  let elsewhere = false; // a number this database doesn't have: another cell's business
   try {
     for (const entry of body?.entry || []) {
       for (const change of entry?.changes || []) {
         const v = change?.value; const pnid = v?.metadata?.phone_number_id;
         if (!pnid) continue;
         const tenant = await tenantFor(pnid);
-        if (!tenant) { console.warn(`[Webhook] no business for phone number id ${pnid}`); continue; }
+        if (!tenant) { elsewhere = true; if (!otherCells(c.env).length) console.warn(`[Webhook] no business for phone number id ${pnid}`); continue; }
         const names = new Map((v.contacts || []).map((x) => [x?.wa_id, x?.profile?.name]));
         // Messages: stored durably in the chat's Durable Object before we answer Meta.
         for (const m of v.messages || []) {
@@ -220,6 +224,7 @@ app.post('/webhook', async (c) => {
         for (const s of v.statuses || []) if (s?.id && s?.status) await applyStatus(c.env, tenant, s);
       }
     }
+    if (elsewhere && !c.req.header(FORWARDED)) await forwardWebhook(c.env, raw, c.req.header('x-hub-signature-256'));
   } catch (err) {
     console.error('[Webhook] could not store events, asking Meta to retry:', err.message);
     return c.text('Retry later', 500);
@@ -1198,7 +1203,8 @@ app.get('/api/media/:tid/:file', tenantAccess(), async (c) => {
   const { tid, file } = c.req.param();
   if (!MEDIA_FILE.test(file)) return fail(c, 400, 'Invalid file name');
   if (onlyFor(c.get('auth'))) { // an agent: only files from the chats of their own leads
-    const row = await c.env.DB.prepare('SELECT l.assigned_to FROM messages m JOIN leads l ON l.tenant_id = m.tenant_id AND l.phone = m.phone WHERE m.tenant_id = ? AND m.meta LIKE ? LIMIT 1').bind(tid, `%${file}%`).first();
+    const row = await c.env.DB.prepare('SELECT l.assigned_to FROM messages m JOIN leads l ON l.tenant_id = m.tenant_id AND l.phone = m.phone WHERE m.tenant_id = ? AND m.meta LIKE ? LIMIT 1').bind(tid, `%${file}%`).first()
+      || await c.env.DB.prepare('SELECT l.assigned_to FROM archives a JOIN leads l ON l.tenant_id = a.tenant_id AND l.phone = a.phone WHERE a.tenant_id = ? AND a.media IS NOT NULL AND a.media LIKE ? LIMIT 1').bind(tid, `%${file}%`).first();
     if (!row || row.assigned_to !== onlyFor(c.get('auth'))) return fail(c, 404, 'File not found');
   }
   const key = `inbound/${tid}/${file}`;
@@ -1212,8 +1218,21 @@ app.notFound((c) => (c.req.path.startsWith('/api/') ? fail(c, 404, 'Not found') 
 /** Admin: what the monitor sees right now (the dashboard's "System health"). */
 app.get('/api/monitor', async (c) => {
   if (c.get('auth').role !== 'admin') return fail(c, 403, 'Admins only.');
-  return c.json({ success: true, problems: await findProblems(c.env) });
+  return c.json({ success: true, problems: await findProblems(c.env), backup: await lastBackup(c.env) });
 });
+
+/** The quieter jobs, in their own run (a run may make at most 1,000 queries): backup, archive, deleting what is too old. */
+async function maintenance(env, opts = {}) {
+  const safe = (label, p) => p.catch((err) => { console.error(`[${label}] failed:`, err.message); return { error: err.message }; });
+  return {
+    backup: await safe('Backup', runBackup(env, opts)),
+    archived: await safe('Archive', archiveOld(env, Number(env.ARCHIVE_DAYS) || 0)),
+    // Chat messages and customers' files are kept for RETENTION_DAYS (default 365), then deleted.
+    removed: await safe('Privacy', applyRetention(env, Number(env.RETENTION_DAYS) || 365)),
+  };
+}
+/** Admin: run those jobs now (also how staging checks them: it has no timer). */
+app.post('/api/monitor/run', requireAdmin, async (c) => c.json({ success: true, ...(await maintenance(c.env, { force: true })) }));
 
 /** Every 10 minutes: Meta's live limit / quality (every 3 hours per business) and a nudge for running campaigns. */
 async function campaignsTick(env) {
@@ -1226,14 +1245,12 @@ async function campaignsTick(env) {
 
 export default {
   fetch: app.fetch,
-  // Every 10 minutes: check the bot is answering and alert the admin's phone if not.
-  scheduled: (event, env, ctx) => ctx.waitUntil(Promise.all([
+  // Every 10 minutes: check the bot is answering and alert the admin's phone if not. Five minutes later: maintenance.
+  scheduled: (event, env, ctx) => ctx.waitUntil(event.cron?.startsWith('5-55') ? maintenance(env) : Promise.all([
     runMonitor(env).catch((err) => console.error('[Monitor] failed:', err.message)),
     dailySummary(env, event.scheduledTime).catch((err) => console.error('[Monitor] daily summary failed:', err.message)),
     campaignsTick(env).catch((err) => console.error('[Campaigns] tick failed:', err.message)),
     moveInboundToPrivate(env).catch((err) => console.error('[Media] move failed:', err.message)),
-    // Chat messages and customers' files are kept for RETENTION_DAYS (default 365), then deleted.
-    applyRetention(env, Number(env.RETENTION_DAYS) || 365).catch((err) => console.error('[Privacy] retention failed:', err.message)),
     translateCatalogs(env).catch((err) => console.error('[Translate] failed:', err.message)),
     // Customers who wrote and still have nobody: given to someone (every lead always has one person).
     shareEverywhere(env).catch((err) => console.error('[Assign] failed:', err.message)),

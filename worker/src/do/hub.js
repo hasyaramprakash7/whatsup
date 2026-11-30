@@ -163,10 +163,18 @@ export class BusinessHub extends DurableObject {
     const since = new Date(now - 864e5).toISOString();
     const perTick = Math.max(1, Number(this.env.BROADCAST_RATE_PER_SECOND) || 10);
     // Limit reached: only customers who wrote in the last 24 hours can still get it (Meta doesn't count them).
-    const due = (await DB.prepare(`SELECT r.campaign_id, r.phone, r.name, r.vars, r.attempts, l.status AS lead_status, l.name AS lead_name, l.reach_status, l.capped_until, l.language, l.last_inbound_at
-      FROM campaign_recipients r JOIN campaigns c ON c.id = r.campaign_id LEFT JOIN leads l ON l.tenant_id = r.tenant_id AND l.phone = r.phone
-      WHERE r.campaign_id IN (${q}) AND r.status = 'waiting' AND (r.next_at IS NULL OR r.next_at <= ?) ${room > 0 ? '' : 'AND l.last_inbound_at >= ?'}
-      ORDER BY c.created_at, r.rowid LIMIT ?`).bind(...ids, nowIs, ...(room > 0 ? [] : [since]), room > 0 ? Math.min(perTick, room) : perTick).all()).results;
+    const want = room > 0 ? Math.min(perTick, room) : perTick;
+    const due = [];
+    // Campaign by campaign, oldest first; only as many people as are sent now (never the whole waiting list).
+    for (const c of active) {
+      for (const when of ['r.next_at IS NULL', 'r.next_at <= ?2']) {
+        if (due.length >= want) break;
+        due.push(...(await DB.prepare(`SELECT r.campaign_id, r.phone, r.name, r.vars, r.attempts, l.status AS lead_status, l.name AS lead_name, l.reach_status, l.capped_until, l.language, l.last_inbound_at
+          FROM campaign_recipients r LEFT JOIN leads l ON l.tenant_id = r.tenant_id AND l.phone = r.phone
+          WHERE r.campaign_id = ?1 AND r.status = 'waiting' AND ?2 IS NOT NULL AND ${when} ${room > 0 ? '' : 'AND l.last_inbound_at >= ?4'}
+          ORDER BY ${when.includes('NULL') ? '' : 'r.next_at, '}r.rowid LIMIT ?3`).bind(c.id, nowIs, want - due.length, ...(room > 0 ? [] : [since])).all()).results);
+      }
+    }
 
     if (due.length) {
       const byId = Object.fromEntries(active.map((c) => [c.id, c]));
@@ -184,8 +192,11 @@ export class BusinessHub extends DurableObject {
 
     // What next: finished campaigns, more now, or wait for the limit / a retry.
     const nowIs2 = new Date().toISOString();
-    const left = (await DB.prepare(`SELECT campaign_id, COUNT(*) AS n, SUM(CASE WHEN next_at IS NULL OR next_at <= ? THEN 1 ELSE 0 END) AS due_now, MIN(CASE WHEN next_at > ? THEN next_at END) AS later
-      FROM campaign_recipients WHERE campaign_id IN (${q}) AND status = 'waiting' GROUP BY campaign_id`).bind(nowIs2, nowIs2, ...ids).all()).results;
+    const left = (await DB.prepare(`SELECT * FROM (SELECT c.id AS campaign_id,
+        EXISTS (SELECT 1 FROM campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'waiting' AND r.next_at IS NULL)
+          OR EXISTS (SELECT 1 FROM campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'waiting' AND r.next_at <= ?) AS due_now,
+        (SELECT MIN(r.next_at) FROM campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'waiting' AND r.next_at > ?) AS later
+      FROM campaigns c WHERE c.id IN (${q})) WHERE due_now OR later IS NOT NULL`).bind(nowIs2, nowIs2, ...ids).all()).results;
     for (const c of active) {
       if (left.some((x) => x.campaign_id === c.id)) continue;
       await setCampaignStatus(this.env, tenantId, c.id, 'done');

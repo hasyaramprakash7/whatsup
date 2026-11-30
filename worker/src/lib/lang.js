@@ -93,15 +93,18 @@ export function itemDescriptionIn(it, lang) {
  */
 export async function translateCatalogs(env, max = 8) {
   if (!env.AI) return 0;
-  const { results: used } = await env.DB.prepare(`SELECT l.tenant_id, l.language FROM leads l JOIN tenants t ON t.id = l.tenant_id
-    WHERE t.is_active = 1 AND l.language IS NOT NULL AND l.language != 'en' GROUP BY l.tenant_id, l.language`).all();
+  // One query for every business: products with no up-to-date translation in a language its customers use.
+  const { results } = await env.DB.prepare(`SELECT u.tenant_id, u.lang, i.id, i.description, i.details
+    FROM (SELECT DISTINCT k.tenant_id, k.value AS lang FROM lead_counts k INDEXED BY lead_counts_lang JOIN tenants t ON t.id = k.tenant_id WHERE k.kind = 'lang' AND k.n > 0 AND t.is_active = 1) u
+    JOIN catalog_items i ON i.tenant_id = u.tenant_id
+    WHERE i.description != '' AND (json_extract(i.details, '$.tr.' || u.lang) IS NULL OR COALESCE(json_extract(i.details, '$.tr_src.' || u.lang), '') != i.description)
+      AND NOT (u.lang = 'te' AND COALESCE(json_extract(i.details, '$.te_description'), '') != '' AND COALESCE(json_extract(i.details, '$.te_src'), '') = '')
+    ORDER BY u.tenant_id, u.lang LIMIT ?`).bind(max).all();
   let done = 0;
-  for (const { tenant_id: tid, language: lang } of used) {
-    if (!isLang(lang) || done >= max) continue;
-    const { results } = await env.DB.prepare(`SELECT id, description, details FROM catalog_items WHERE tenant_id = ? AND description != ''
-      AND (json_extract(details, '$.tr.' || ?) IS NULL OR COALESCE(json_extract(details, '$.tr_src.' || ?), '') != description) LIMIT ?`).bind(tid, lang, lang, max - done).all();
-    const todo = results.filter((r) => !(lang === 'te' && JSON.parse(r.details || '{}').te_description && !JSON.parse(r.details || '{}').te_src));
-    if (!todo.length) continue;
+  const groups = {};
+  for (const r of results) if (isLang(r.lang)) (groups[r.tenant_id + '|' + r.lang] ||= []).push(r);
+  for (const todo of Object.values(groups)) {
+    const lang = todo[0].lang;
     const tr = await translateWithEnv(env, lang, todo.map((r) => r.description));
     for (const [i, r] of todo.entries()) {
       if (!tr[i]) continue;

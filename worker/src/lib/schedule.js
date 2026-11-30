@@ -28,10 +28,10 @@ export async function setFollowUp(env, tenantId, phone, at, note = '') {
   return rowToLead(row);
 }
 
-/** Reminders that are due now (cron): marked as sent and returned, so each reminder goes out once. */
+/** Reminders that are due now (cron): marked as sent and returned, so each reminder goes out once. At most 100 a run. */
 export async function dueReminders(env, now = new Date()) {
-  const { results } = await env.DB.prepare(`UPDATE leads SET follow_up_alerted_at = ? WHERE follow_up_at IS NOT NULL AND follow_up_at <= ?
-      AND follow_up_alerted_at IS NULL AND follow_up_at >= ? RETURNING *`)
+  const { results } = await env.DB.prepare(`UPDATE leads SET follow_up_alerted_at = ? WHERE id IN (SELECT id FROM leads WHERE follow_up_at IS NOT NULL AND follow_up_at <= ?
+      AND follow_up_alerted_at IS NULL AND follow_up_at >= ? ORDER BY follow_up_at LIMIT 100) RETURNING *`)
     .bind(now.toISOString(), now.toISOString(), new Date(now.getTime() - 864e5).toISOString()).all();
   return results.map(rowToLead);
 }

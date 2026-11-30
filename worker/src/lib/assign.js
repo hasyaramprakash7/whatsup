@@ -10,7 +10,7 @@ import { isLang } from './i18n/languages.js';
 
 export const ASSIGN_MODES = ['off', 'turn', 'least', 'rules'];
 export const FALLBACKS = ['turn', 'least', 'none'];
-const OPEN = "status NOT IN ('CONVERTED', 'COLD')";
+const OPEN = "'NEW', 'CONTACTED', 'ENGAGED', 'QUALIFIED'"; // every status but CONVERTED and COLD
 const now = () => new Date().toISOString();
 
 /** The business's sharing settings (always a complete object). */
@@ -55,7 +55,7 @@ export function ruleMatches(rule, lead) {
  */
 async function availableAgents(env, tenantId) {
   const { results } = await env.DB.prepare(`SELECT m.id, m.name, m.role, m.last_assigned_at,
-      (SELECT COUNT(*) FROM leads l WHERE l.tenant_id = m.tenant_id AND l.assigned_to = m.id AND l.${OPEN}) AS open
+      (SELECT COALESCE(SUM(k.n), 0) FROM lead_counts k WHERE k.tenant_id = m.tenant_id AND k.kind = 'status' AND k.value IN (${OPEN}) AND k.who = m.id) AS open
     FROM team_members m WHERE m.tenant_id = ? AND m.revoked_at IS NULL AND m.available = 1 ORDER BY m.created_at`).bind(tenantId).all();
   const agents = results.filter((m) => m.role === 'agent');
   return agents.length ? agents : results.filter((m) => m.role === 'owner');
@@ -131,15 +131,18 @@ export async function shareUnassigned(env, tenant, how = 'turn', { limit = 500, 
  * shares leads — older chats from before sharing was on, or messages that came while nobody was available.
  * With rules, a chat is left 30 minutes for a rule to fit first. Returns how many were given out.
  */
-export async function shareEverywhere(env, { perBusiness = 200 } = {}) {
-  const { results } = await env.DB.prepare('SELECT id, team FROM tenants WHERE is_active = 1').all();
+export async function shareEverywhere(env, { perBusiness = 200, perRun = 200, businesses = 100 } = {}) {
+  // Only businesses with someone waiting, and a fair share of them per run: one run may make at most 1,000 queries.
+  const { results } = await env.DB.prepare(`SELECT t.id, t.team FROM tenants t WHERE t.is_active = 1
+    AND t.id IN (SELECT tenant_id FROM lead_counts WHERE kind = 'waiting' AND n > 0) ORDER BY random() LIMIT ?`).bind(businesses).all();
   let n = 0;
   for (const r of results) {
+    if (n >= perRun) break; // the rest in 10 minutes
     let team = {}; try { team = JSON.parse(r.team || '{}') || {}; } catch { /* default */ }
     const s = assignSettings({ team });
     const how = s.mode === 'off' ? null : s.mode === 'rules' ? (s.fallback === 'none' ? null : s.fallback) : s.mode;
     if (!how) continue;
-    const k = await shareUnassigned(env, { _id: r.id }, how, { limit: perBusiness, quietFor: s.mode === 'rules' ? 30 * 60000 : 0 });
+    const k = await shareUnassigned(env, { _id: r.id }, how, { limit: Math.min(perBusiness, perRun - n), quietFor: s.mode === 'rules' ? 30 * 60000 : 0 });
     // Open dashboards (owners' and agents') reload their lists.
     if (k && env.HUB) await env.HUB.get(env.HUB.idFromName(r.id)).publish('leads:assigned', { count: k }, null).catch(() => {});
     n += k;
@@ -162,12 +165,12 @@ export async function releaseMember(env, tenant, memberId) {
 /** Per agent: open leads, waiting chats, bookings today (the owner's "who has how much work" view). */
 export async function workload(env, tenantId) {
   const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
-  const { results } = await env.DB.prepare(`SELECT assigned_to AS id,
-      SUM(CASE WHEN ${OPEN} THEN 1 ELSE 0 END) AS open,
-      SUM(CASE WHEN bot_paused = 1 AND last_message_direction = 'in' THEN 1 ELSE 0 END) AS waiting,
-      SUM(CASE WHEN status = 'CONVERTED' THEN 1 ELSE 0 END) AS won,
-      COUNT(*) AS total
-    FROM leads WHERE tenant_id = ? AND assigned_to IS NOT NULL GROUP BY assigned_to`).bind(tenantId).all();
+  const { results } = await env.DB.prepare(`SELECT who AS id,
+      SUM(CASE WHEN kind = 'status' AND value IN (${OPEN}) THEN n ELSE 0 END) AS open,
+      SUM(CASE WHEN kind = 'reply' THEN n ELSE 0 END) AS waiting,
+      SUM(CASE WHEN kind = 'status' AND value = 'CONVERTED' THEN n ELSE 0 END) AS won,
+      SUM(CASE WHEN kind = 'status' THEN n ELSE 0 END) AS total
+    FROM lead_counts WHERE tenant_id = ? AND kind IN ('status', 'reply') AND who != '' GROUP BY who`).bind(tenantId).all();
   return Object.fromEntries(results.map((r) => [r.id, { open: r.open || 0, waiting: r.waiting || 0, won: r.won || 0, total: r.total || 0 }]));
 }
 
