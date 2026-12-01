@@ -95,9 +95,9 @@ function previewOf(type, text, meta) {
 }
 
 /** Saves one message, updates the lead's inbox fields and notifies dashboards. Never throws. */
-export async function recordMessage(env, { tenantId, phone, direction, sentBy, type, text = '', meta = null, waMessageId = null, status, profileName = null, tenant = null }) {
+export async function recordMessage(env, { tenantId, phone, direction, sentBy, type, text = '', meta = null, waMessageId = null, status, profileName = null, tenant = null, campaignId = null }) {
   try {
-    const message = await insertMessage(env, { tenantId, phone, direction, sentBy, type, text, meta, waMessageId, status: status || (direction === 'in' ? 'received' : 'sent') });
+    const message = await insertMessage(env, { tenantId, phone, direction, sentBy, type, text, meta, waMessageId, campaignId, status: status || (direction === 'in' ? 'received' : 'sent') });
     const set = {
       lastMessageAt: message.createdAt, lastMessagePreview: previewOf(type, text, meta).slice(0, 140),
       lastMessageDirection: direction, lastMessageSentBy: sentBy,
@@ -117,8 +117,8 @@ export async function recordMessage(env, { tenantId, phone, direction, sentBy, t
 }
 
 /** onSent hook for WhatsAppClient: logs each successful send as an outbound chat message. */
-export const outboundRecorder = (env, tenantId, sentBy) => (payload, response) =>
-  recordMessage(env, { tenantId, phone: payload.to, direction: 'out', sentBy, ...describeOutbound(payload), waMessageId: response?.messages?.[0]?.id || null });
+export const outboundRecorder = (env, tenantId, sentBy, extra = () => ({})) => (payload, response) =>
+  recordMessage(env, { tenantId, phone: payload.to, direction: 'out', sentBy, ...describeOutbound(payload), waMessageId: response?.messages?.[0]?.id || null, ...extra() });
 
 export async function recordInbound(env, tenantId, from, message, profileName, tenant = null) {
   const out = await recordMessage(env, { tenantId, phone: from, direction: 'in', sentBy: 'customer', ...describeInbound(message), waMessageId: message.id || null, profileName, tenant });

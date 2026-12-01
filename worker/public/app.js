@@ -141,13 +141,13 @@
     $('#toasts').appendChild(el);
     setTimeout(() => el.remove(), timeout);
   }
-  function modal(html, { onMount, wide } = {}) {
+  function modal(html, { onMount, wide, sticky } = {}) { // sticky: closes only with its own button
     const back = document.createElement('div');
     back.className = 'modal-backdrop';
     back.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="${wide ? '' : 'max-width:560px'}">${html}</div>`;
     const close = () => { back.remove(); document.removeEventListener('keydown', onKey); };
-    const onKey = (e) => { if (e.key === 'Escape') close(); };
-    back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+    const onKey = (e) => { if (e.key === 'Escape' && !sticky) close(); };
+    back.addEventListener('mousedown', (e) => { if (e.target === back && !sticky) close(); });
     document.addEventListener('keydown', onKey);
     document.body.appendChild(back);
     hydrateIcons(back);
@@ -309,6 +309,7 @@
     store.set(KEY_STORAGE, null, sessionStorage); store.set(KEY_STORAGE, null);
     state.auth = null;
     disconnectLive();
+    $$('.modal-backdrop').forEach((m) => m.remove()); // a key must not stay on screen after signing out
     showLogin(message);
   }
   // Sign in: the key (and the 2-step code, when the key has it) is exchanged for a session; the key itself is not stored.
@@ -829,7 +830,7 @@
   function resetTenantMemory() {
     state.inbox = null; state.builder = null; state.profileDraft = null; state.aiDraft = null; state.catalogAll = [];
     clearInterval(bcTimer); bcTimer = null;
-    Object.assign(bcData, { limit: null, reasons: {}, campaigns: [], templates: null, tplError: '', msg: null, lang: '' });
+    Object.assign(bcData, { limit: null, reasons: {}, campaigns: [], days: null, daysAt: 0, templates: null, tplError: '', msg: null, lang: '' });
     bc = null;
   }
   async function selectTenant(id, { silent } = {}) {
@@ -1073,7 +1074,10 @@
     clients: { title: 'Businesses', icon: 'key', render: renderClients, admin: true },
     activity: { title: 'Activity log', icon: 'activity', render: renderActivity },
     team: { title: 'Team & security', icon: 'shield', render: renderTeam },
+    report: { title: 'Delivery report', icon: 'list', render: renderReport }, // opened from Broadcast
   };
+  const myKeyLink = () => (state.auth?.memberId ? `<a href="#" id="me-key" title="See the key you sign in with">${icon('key')}<span>My key</span></a>` : '');
+  const wireMyKey = () => $('#me-key')?.addEventListener('click', (e) => { e.preventDefault(); showMemberKey(null, state.auth.memberId); });
   function renderNav() {
     const link = (p, extra = '') => `<a href="#/${p}" data-page="${p}" title="${esc(PAGES[p].title)}">${icon(PAGES[p].icon)}<span>${PAGES[p].title}</span>${extra}</a>`;
     if (isAgent()) {
@@ -1082,8 +1086,10 @@
         <div class="nav-label">My work</div>
         ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('schedule')}
         <div class="nav-label">Me</div>
-        <a href="#" id="me-available" title="Tap to switch. Away: you get no new leads (your own leads stay yours)"></a>`;
+        <a href="#" id="me-available" title="Tap to switch. Away: you get no new leads (your own leads stay yours)"></a>
+        ${myKeyLink()}`;
       $$('#nav a').forEach((a) => a.addEventListener('click', () => $('#shell').classList.remove('nav-open')));
+      wireMyKey();
       const drawAvailable = (on) => { const a = $('#me-available'); if (!a) return; a.dataset.on = on ? '1' : ''; a.innerHTML = `${icon(on ? 'check' : 'pause')}<span>${on ? 'Available for new leads' : 'Away — no new leads'}</span>`; };
       drawAvailable(true); state.drawAvailable = drawAvailable;
       api('GET', '/me').then((r) => drawAvailable(r.available !== false)).catch(() => {});
@@ -1107,10 +1113,11 @@
       <div class="nav-label">Workspace</div>
       ${link('overview')}${link('inbox', `<span class="badge" id="nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${link('leads')}${link('confirmed')}${link('broadcast')}${link('schedule')}
       <div class="nav-label">Configure</div>
-      ${link('flow')}${link('catalog')}${link('ai')}${link('profile')}${link('settings')}${link('team')}
+      ${link('flow')}${link('catalog')}${link('ai')}${link('profile')}${link('settings')}${link('team')}${myKeyLink()}
       ${isAdmin() ? `<div class="nav-label">Admin</div>${link('clients')}` : ''}
       ${link('activity')}`;
     $$('#nav a').forEach((a) => a.addEventListener('click', () => $('#shell').classList.remove('nav-open')));
+    wireMyKey();
     // Phone: app-style tab bar. "More" opens the full menu as a drawer.
     const tab = (p, label, extra = '') => `<a href="#/${p}" data-page="${p}">${icon(PAGES[p].icon)}<span>${label}</span>${extra}</a>`;
     $('#tabbar').innerHTML = `${tab('overview', 'Home')}${tab('inbox', 'Inbox', `<span class="badge nav-unread" ${state.unreadChats ? '' : 'hidden'}>${state.unreadChats}</span>`)}${tab('leads', 'Leads')}${tab('broadcast', 'Broadcast')}
@@ -1121,8 +1128,8 @@
   const TAB_PAGES = ['overview', 'inbox', 'leads', 'broadcast'];
   function markActiveTab() {
     const p = state.route?.page;
-    $$('#tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.page === p));
-    $('#tab-more')?.classList.toggle('active', !!p && !TAB_PAGES.includes(p));
+    $$('#tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.page === (p === 'report' ? 'broadcast' : p)));
+    $('#tab-more')?.classList.toggle('active', !!p && p !== 'report' && !TAB_PAGES.includes(p));
   }
 
   // Phones show table rows as cards; CSS prints each cell's column name from data-label.
@@ -1166,7 +1173,7 @@
     if (isAgent() && !['overview', 'inbox', 'leads', 'confirmed', 'schedule'].includes(p)) p = 'overview'; // agents: their own leads only
     const prev = state.route.page;
     state.route = { page: p, arg: arg ? decodeURIComponent(arg) : null };
-    $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === p));
+    $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.page === (p === 'report' ? 'broadcast' : p)));
     markActiveTab();
     document.body.classList.toggle('in-chat', p === 'inbox' && !!state.route.arg);
     $('#shell').classList.remove('nav-open');
@@ -1997,9 +2004,9 @@
   // ============================================================
   // ---------- Broadcast: daily limit, message (template + blanks + project), campaigns ----------
   const inr = (n) => `₹${(Math.round((n || 0) * 100) / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
-  const atLabel = (d) => (d ? new Date(d).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '');
+  const atLabel = (d) => (d ? new Date(d).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true }) : '');
   const hourLabel = (h) => (h === 0 || h === 24 ? '12 AM' : h === 12 ? '12 PM' : h < 12 ? `${h} AM` : `${h - 12} PM`);
-  const bcData = { limit: null, reasons: {}, campaigns: [], templates: null, tplError: '', msg: null };
+  const bcData = { limit: null, reasons: {}, campaigns: [], days: null, daysAt: 0, templates: null, tplError: '', msg: null };
   let bcTimer = null;
 
   function drawLimit() {
@@ -2008,16 +2015,30 @@
     const pct = L.unlimited ? 0 : Math.min(100, Math.round((L.used / Math.max(L.limit, 1)) * 100));
     const meta = L.metaLimit == null ? 'not checked yet' : L.metaLimit === 'unlimited' ? 'Unlimited' : `${Number(L.metaLimit).toLocaleString('en-IN')} a day`;
     const q = String(L.quality || '').toUpperCase();
-    el.innerHTML = `
+    // The figures refresh by themselves; the form stays as it is, so a number being typed is not lost.
+    if (!$('#bc-limit-now')) { el.innerHTML = '<div class="stack" id="bc-limit-now"></div><div id="bc-limit-set"></div>'; drawLimitForm(L); }
+    const box = $('#bc-limit-now');
+    box.innerHTML = `
       <div class="stat-chips"><div class="stat-chip"><b>${cap}</b><span>Daily limit${L.mode === 'manual' ? ' (yours)' : ' (Meta)'}</span></div>
         <div class="stat-chip"><b>${L.used.toLocaleString('en-IN')}</b><span>Used, last 24 h</span></div>
-        <div class="stat-chip"><b>${L.unlimited ? '∞' : L.room.toLocaleString('en-IN')}</b><span>Left right now</span></div></div>
+        <div class="stat-chip"><b>${L.unlimited ? '∞' : L.room.toLocaleString('en-IN')}</b><span>Left right now</span></div>
+        <div class="stat-chip"><b>${(L.waiting || 0).toLocaleString('en-IN')}</b><span>Waiting to be sent</span></div></div>
       ${L.unlimited ? '' : `<div class="bar" title="${pct}% used"><i style="width:${pct}%"></i></div>`}
       ${!L.unlimited && L.room === 0 && L.freesAt ? `<p class="hint">More room from about <strong>${esc(atLabel(L.freesAt))}</strong> (Meta counts the last 24 hours).</p>` : ''}
       <p class="hint">Meta's limit for your number: <strong>${esc(meta)}</strong>${q ? ` · quality <span class="pill ${q === 'GREEN' ? 'd-READ' : q === 'YELLOW' ? 'd-QUEUED' : 'd-FAILED'}">${q === 'GREEN' ? 'High' : q === 'YELLOW' ? 'Medium' : q === 'RED' ? 'Low' : esc(q)}</span>` : ''}${L.metaCheckedAt ? ` · checked ${esc(relTime(L.metaCheckedAt))}` : ''}
         <button type="button" class="btn sm ghost" id="bc-limit-check">${icon('refresh', 'sm')}Check now</button></p>
       ${L.aboveMeta ? `<div class="banner red">${icon('alert')}<div>Your number (${L.limit.toLocaleString('en-IN')}) is higher than Meta's limit (${esc(meta)}). WhatsApp will refuse the extra messages — use Auto, or a number up to Meta's limit.</div></div>` : ''}
-      ${['YELLOW', 'RED'].includes(q) ? `<div class="banner amber">${icon('alert')}<div>Your number's quality is ${q === 'RED' ? 'low' : 'medium'}. Send only to people who know you, and fewer per day, until it is back to High.</div></div>` : ''}
+      ${['YELLOW', 'RED'].includes(q) ? `<div class="banner amber">${icon('alert')}<div>Your number's quality is ${q === 'RED' ? 'low' : 'medium'}. Send only to people who know you, and fewer per day, until it is back to High.</div></div>` : ''}`;
+    hydrateIcons(box);
+    $('#bc-limit-check').addEventListener('click', async (e) => {
+      const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="spinner"></span>';
+      try { bcData.limit = (await api('POST', `/tenants/${state.tenantId}/sending/refresh`)).limit; drawLimit(); drawSendSummary(); }
+      catch (err) { toast('Could not check', err.message, { kind: 'error' }); drawLimit(); }
+    });
+  }
+  function drawLimitForm(L) {
+    const el = $('#bc-limit-set');
+    el.innerHTML = `
       <form class="stack" id="bc-limit-form" style="gap:10px">
         <div class="row wrap" style="gap:14px">
           <label class="row" style="gap:6px"><input type="radio" name="mode" value="auto" ${L.mode !== 'manual' ? 'checked' : ''} />Auto — follow Meta (250 → 2,000 → 10,000 … by itself)</label>
@@ -2043,13 +2064,8 @@
       try {
         const res = await api('PUT', `/tenants/${state.tenantId}/sending`, { limitMode: f.mode.value, manualLimit: f.mode.value === 'manual' ? f.manual.value : null,
           startHour: Number(f.start.value), endHour: Number(f.end.value), costMarketing: Number(f.costM.value), costUtility: Number(f.costU.value) });
-        bcData.limit = res.limit; drawLimit(); drawSendSummary(); toast('Saved', 'Daily limit and sending hours updated.');
+        bcData.limit = res.limit; msg.textContent = ''; drawLimit(); drawSendSummary(); loadDays(); toast('Saved', 'Daily limit and sending hours updated.');
       } catch (err) { msg.textContent = err.message; msg.className = 'small'; msg.style.color = 'var(--danger)'; }
-    });
-    $('#bc-limit-check').addEventListener('click', async (e) => {
-      const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="spinner"></span>';
-      try { bcData.limit = (await api('POST', `/tenants/${state.tenantId}/sending/refresh`)).limit; drawLimit(); drawSendSummary(); }
-      catch (err) { toast('Could not check', err.message, { kind: 'error' }); b.disabled = false; b.innerHTML = `${icon('refresh', 'sm')}Check now`; hydrateIcons(b.parentElement); }
     });
   }
 
@@ -2180,10 +2196,14 @@
     const n = bc?.sel?.size || 0; const L = bcData.limit; const t = currentTpl();
     if (!n || !L) { el.innerHTML = ''; return; }
     const each = String(t?.category || 'MARKETING').toUpperCase() === 'MARKETING' ? L.costMarketing : L.costUtility;
-    const days = L.unlimited ? 1 : (n <= L.room ? 1 : (L.room > 0 ? 1 : 0) + Math.ceil((n - L.room) / Math.max(L.limit, 1)));
+    // People already waiting in other campaigns go first.
+    const ahead = L.waiting || 0; const all = ahead + n;
+    const days = L.unlimited ? 1 : (all <= L.room ? 1 : (L.room > 0 ? 1 : 0) + Math.ceil((all - L.room) / Math.max(L.limit, 1)));
+    const first = L.unlimited ? n : Math.max(0, Math.min(n, L.room - ahead));
+    const firstDay = L.open ? 'today' : `from ${atLabel(L.nextOpenAt)}`;
     el.innerHTML = `<div class="banner ${days > 1 ? 'amber' : 'green'}">${icon(days > 1 ? 'calendar' : 'check')}<div><strong>${n.toLocaleString('en-IN')} people · about ${inr(n * each)}</strong>${t ? ` (${inr(each)} each, ${esc(String(t.category || '').toLowerCase())})` : ''}<br>
-      ${days > 1 ? `Daily limit ${L.limit.toLocaleString('en-IN')}: <strong>${Math.min(n, L.room).toLocaleString('en-IN')} today</strong>, the rest continue by themselves — about <strong>${days} days</strong>. Keep enough money in Meta for about ${inr(Math.min(n, L.limit) * each)} a day.` : 'All of them today.'}
-      ${L.open ? '' : ` Sending starts at ${hourLabel(L.startHour)} (outside sending hours now).`}</div></div>`;
+      ${days > 1 ? `Daily limit ${L.limit.toLocaleString('en-IN')}: ${ahead ? `${ahead.toLocaleString('en-IN')} people are already waiting and go first. ` : ''}<strong>${first.toLocaleString('en-IN')} ${esc(firstDay)}</strong>, the rest continue by themselves — about <strong>${days} days</strong>. Keep enough money in Meta for about ${inr(Math.min(n, L.limit) * each)} a day.` : `All of them ${esc(firstDay)}.`}
+      ${L.open ? '' : ' Outside sending hours now.'}</div></div>`;
     hydrateIcons(el);
   }
 
@@ -2191,22 +2211,23 @@
   const CAMP_STATUS = { sending: ['Sending', 'd-DELIVERED'], waiting_limit: ['Daily limit reached — continues by itself', 'd-QUEUED'], waiting_hours: ['Waiting for sending hours', 'd-QUEUED'],
     scheduled: ['Scheduled', 'd-QUEUED'], paused: ['Paused', 'd-FAILED'], done: ['Finished', 'd-READ'], cancelled: ['Cancelled', 'plain'] };
   function campaignHtml(c) {
-    const s = c.stats; const [label, cls] = CAMP_STATUS[c.status] || [c.status, 'plain'];
+    const s = c.stats; const [label, cls] = c.retryAt ? [`Trying ${s.waiting.toLocaleString('en-IN')} held by WhatsApp again`, 'd-QUEUED'] : CAMP_STATUS[c.status] || [c.status, 'plain'];
     const fails = s.failed + s.invalid + s.capped;
     const finished = s.accepted + fails + s.skipped + s.cancelled;
     const pct = s.total ? Math.round((finished / s.total) * 100) : 0;
     const L = bcData.limit;
-    const when = c.status === 'scheduled' ? ` · ${esc(atLabel(c.startAt))}` : c.status === 'waiting_limit' && L?.freesAt ? ` · next from ${esc(atLabel(L.freesAt))}` : c.status === 'waiting_hours' && L?.nextOpenAt ? ` · ${esc(atLabel(L.nextOpenAt))}` : '';
+    const when = c.retryAt ? ` · from ${esc(atLabel(c.retryAt))}` : c.status === 'scheduled' ? ` · ${esc(atLabel(c.startAt))}` : c.status === 'waiting_limit' && L?.freesAt ? ` · next from ${esc(atLabel(L.freesAt))}` : c.status === 'waiting_hours' && L?.nextOpenAt ? ` · ${esc(atLabel(L.nextOpenAt))}` : '';
     const live = ['sending', 'waiting_limit', 'waiting_hours', 'scheduled'].includes(c.status);
     return `<div class="stack" style="gap:8px;padding:12px;border:1px solid var(--border);border-radius:12px" data-camp="${esc(c._id)}">
       <div class="row wrap" style="gap:8px"><strong class="grow">${esc(c.name)}</strong><span class="pill ${cls}">${esc(label)}${when}</span></div>
-      <div class="hint">${esc(c.templateName)} · ${esc(c.templateLang)}${c.itemId && projectOf(c.itemId) ? ` · ${esc(projectOf(c.itemId).name)}` : ''} · started ${esc(relTime(c.createdAt))}</div>
+      <div class="hint">${esc(c.templateName)} · ${esc(c.templateLang)}${c.itemId && projectOf(c.itemId) ? ` · ${esc(projectOf(c.itemId).name)}` : ''} · ${c.status === 'scheduled' ? 'starts' : 'started'} ${esc(atLabel(c.startAt))}${c.finishedAt ? ` · ${c.status === 'cancelled' ? 'cancelled' : 'finished'} ${esc(atLabel(c.finishedAt))}` : ''}</div>
       ${c.status === 'paused' && c.pausedReason ? `<div class="banner ${c.pausedReason === 'user' ? 'amber' : 'red'}">${icon('alert')}<div>${esc(bcData.reasons[c.pausedReason] || c.pausedReason)}</div></div>` : ''}
       <div class="bar"><i style="width:${pct}%"></i></div>
       <div class="stat-chips">${[['Sent', s.accepted], ['Delivered', s.delivered + s.read], ['Read', s.read], ['Replied', s.replied], ['Visits booked', s.booked], ['Waiting', s.waiting], ['Failed', fails], ['Skipped', s.skipped]]
         .filter(([k, v]) => v || ['Sent', 'Waiting'].includes(k)).map(([k, v]) => `<div class="stat-chip"><b>${(v || 0).toLocaleString('en-IN')}</b><span>${k}</span></div>`).join('')}</div>
       <div class="row wrap" style="gap:8px"><span class="muted small">${s.total.toLocaleString('en-IN')} people · cost so far about ${inr(c.costSoFar)}</span><span class="spacer"></span>
         <button class="btn sm" data-cpeople="${esc(c._id)}">${icon('users', 'sm')}People</button>
+        <a class="btn sm" href="#/report/c-${esc(c._id)}">${icon('list', 'sm')}Report</a>
         ${live ? `<button class="btn sm" data-cact="pause" data-cid="${esc(c._id)}">Pause</button>` : ''}
         ${c.status === 'paused' ? `<button class="btn sm primary" data-cact="resume" data-cid="${esc(c._id)}">Resume</button>` : ''}
         ${live || c.status === 'paused' ? `<button class="btn sm ghost" data-cact="cancel" data-cid="${esc(c._id)}">Cancel</button>` : ''}</div></div>`;
@@ -2217,13 +2238,49 @@
       : `<div class="empty" style="padding:20px 8px"><span class="section-icon indigo">${icon('megaphone', 'lg')}</span><h3>No campaigns yet</h3><p>Your broadcasts show here with live delivered, read and replied counts.</p></div>`;
     hydrateIcons(el);
   }
+  // Day by day: today, the coming days, and what went out on each past day (with times).
+  const bcDayLabel = (d, today) => {
+    const n = Math.round((Date.parse(`${d}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 864e5);
+    return n === 0 ? 'Today' : n === -1 ? 'Yesterday' : n === 1 ? 'Tomorrow' : new Date(`${d}T00:00:00Z`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+  };
+  const bcNum = (n) => (n || 0).toLocaleString('en-IN');
+  function drawDays() {
+    const el = $('#bc-days'); const D = bcData.days; if (!el || !D) return;
+    const t = D.history.find((x) => x.day === D.today) || { sent: 0, reached: 0, read: 0, failed: 0 };
+    const open = new Set($$('[data-dhours]:not([hidden])', el).map((x) => x.dataset.dhours));
+    const times = (d) => (d.first === d.last ? d.first : `${d.first} – ${d.last}`);
+    el.innerHTML = `<div class="stat-chips"><div class="stat-chip"><b>${bcNum(t.sent)}</b><span>Sent today</span></div><div class="stat-chip"><b>${bcNum(t.reached)}</b><span>Reached today</span></div>
+        <div class="stat-chip"><b>${bcNum(t.failed)}</b><span>Not delivered today</span></div><div class="stat-chip"><b>${bcNum(D.waiting)}</b><span>Still to send</span></div></div>
+      ${t.sent ? `<p class="hint">Today's messages went out: <strong>${esc(times(t))}</strong></p>` : ''}
+      <strong>Coming up</strong>
+      ${D.plan.length ? `<div class="table-wrap"><table class="table" id="bc-plan"><thead><tr><th>Day</th><th>About</th><th>Starts</th><th>Left after</th></tr></thead><tbody>${((left) => D.plan.map((p) => { left -= p.n; return `<tr><td data-label="Day"><strong>${esc(bcDayLabel(p.day, D.today))}</strong></td><td data-label="About">${bcNum(p.n)}${p.retry ? ` <span class="muted small">(${bcNum(p.retry)} tried again)</span>` : ''}</td><td data-label="Starts">${esc(p.from)}</td><td data-label="Left after">${bcNum(Math.max(0, left))}</td></tr>`; }).join(''))(D.waiting)}</tbody></table></div>`
+        : `<p class="hint">Nobody is waiting to be sent.</p>`}
+      ${D.waiting || D.paused ? `<a class="btn sm" style="justify-self:start;align-self:flex-start" href="#/report/waiting">${icon('users', 'sm')}See who is waiting</a>` : ''}
+      ${D.paused ? `<p class="hint">${bcNum(D.paused)} more wait in paused campaigns.</p>` : ''}
+      <strong>Sent each day</strong>
+      ${D.history.length ? `<div class="table-wrap"><table class="table" id="bc-history"><thead><tr><th>Day</th><th>Time</th><th>Sent</th><th>Reached</th><th>Read</th><th>Not delivered</th><th></th></tr></thead><tbody>${D.history.map((d) => `<tr data-dtoggle="${esc(d.day)}" style="cursor:pointer" title="Tap for each hour"><td data-label="Day"><strong>${esc(bcDayLabel(d.day, D.today))}</strong></td><td data-label="Time">${esc(times(d))}</td><td data-label="Sent">${bcNum(d.sent)}</td><td data-label="Reached">${bcNum(d.reached)}</td><td data-label="Read">${bcNum(d.read)}</td><td data-label="Not delivered">${bcNum(d.failed)}</td><td data-label=""><a class="btn sm" href="#/report/${esc(d.day)}">${icon('list', 'sm')}Who &amp; when</a></td></tr>
+          <tr data-dhours="${esc(d.day)}" ${open.has(d.day) ? '' : 'hidden'}><td colspan="7" data-label="By hour"><div class="row wrap" style="gap:6px">${d.hours.map((h) => `<span class="pill plain">${hourLabel(h.hour)}: ${bcNum(h.sent)} sent${h.failed ? `, ${bcNum(h.failed)} not delivered` : ''}</span>`).join('')}</div></td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="hint">Nothing sent in the last 14 days.</p>'}
+      <p class="hint">Days and times are India time. “Sent” is every message WhatsApp accepted; “Not delivered” includes people WhatsApp held back. “Coming up” is an estimate.</p>`;
+    hydrateIcons(el);
+    $$('[data-dtoggle]', el).forEach((r) => r.addEventListener('click', (e) => { if (e.target.closest('a')) return; const x = r.nextElementSibling; x.hidden = !x.hidden; }));
+  }
+  async function loadDays() {
+    const tid = state.tenantId; if (!$('#bc-days')) return;
+    bcData.daysAt = Date.now();
+    try { const d = await api('GET', `/campaigns/${tid}/days`); if (tid !== state.tenantId) return; bcData.days = d; drawDays(); }
+    catch (err) { const el = $('#bc-days'); if (el && !bcData.days) el.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+  }
   async function loadCampaigns() {
     if (!$('#bc-campaigns')) return;
+    const tid = state.tenantId;
+    if (Date.now() - bcData.daysAt > 55000) loadDays(); // once a minute is enough
     try {
-      const res = await api('GET', `/campaigns/${state.tenantId}`);
+      const res = await api('GET', `/campaigns/${tid}`);
+      if (tid !== state.tenantId) return; // another business was chosen meanwhile
       bcData.campaigns = res.data; bcData.limit = res.limit; bcData.reasons = res.reasons || {};
       drawCampaigns();
-      if (!$('#bc-limit-form') || !document.activeElement?.closest?.('#bc-limit')) drawLimit();
+      drawLimit();
       drawSendSummary();
     } catch (err) { const el = $('#bc-campaigns'); if (el) el.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
   }
@@ -2235,7 +2292,7 @@
       if (!b.dataset.cact) return;
       if (b.dataset.cact === 'cancel' && !confirm('Cancel this campaign? People who have not got it yet will not get it.')) return;
       b.disabled = true;
-      try { await api('POST', `/campaigns/${state.tenantId}/${b.dataset.cid}/${b.dataset.cact}`); await loadCampaigns(); }
+      try { await api('POST', `/campaigns/${state.tenantId}/${b.dataset.cid}/${b.dataset.cact}`); bcData.daysAt = 0; await loadCampaigns(); }
       catch (err) { toast('Could not update', err.message, { kind: 'error' }); b.disabled = false; }
     });
     clearInterval(bcTimer);
@@ -2272,6 +2329,161 @@
       load();
     } });
   }
+  // ============================================================
+  // Delivery report (full screen): who got what, when, why not, and what happens next
+  // ============================================================
+  const RP_STATUS = { sent: ['Sent', 'd-QUEUED'], delivered: ['Delivered', 'd-DELIVERED'], read: ['Read', 'd-READ'], failed: ['Not delivered', 'd-FAILED'] };
+  const RP_TABS = [['all', 'All', 'sent'], ['delivered', 'Delivered', 'delivered'], ['read', 'Read', 'read'], ['replied', 'Replied', 'replied'], ['failed', 'Not delivered', 'failed'], ['sent', 'On the way', 'pending']];
+  let rp = null; let rpTimer = null; let rpSeq = 0;
+  const rpDay = (n = 0) => new Date(Date.now() + 330 * 60000 + n * 864e5).toISOString().slice(0, 10); // India days
+  const rpTime = (t) => (t ? new Date(t).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }) : '');
+  const rpClock = (t) => (t ? new Date(t).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }) : '');
+  const rpPct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '—');
+  const RP_RANGES = () => [['today', 'Today', rpDay(), rpDay()], ['yesterday', 'Yesterday', rpDay(-1), rpDay(-1)], ['7', 'Last 7 days', rpDay(-6), rpDay()], ['14', 'Last 14 days', rpDay(-13), rpDay()], ['30', 'Last 30 days', rpDay(-29), rpDay()]];
+
+  function renderReport() {
+    const arg = state.route.arg || 'today';
+    rp = { from: rpDay(), to: rpDay(), status: 'all', reason: '', campaign: '', q: '', page: 1, people: '', sel: new Map(), d: null };
+    if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) rp.from = rp.to = arg;
+    else if (arg === 'waiting') rp.people = 'waiting';
+    else if (arg.startsWith('c-')) { rp.campaign = arg.slice(2); rp.from = rpDay(-89); }
+    $('#page').innerHTML = `<div class="page-inner" id="rp">
+      <div class="page-head"><a class="btn sm" href="#/broadcast" aria-label="Back to Broadcast">← Broadcast</a><div><h1>Delivery report</h1><p>Every broadcast message: who, when, delivered or not, why, and what happens next.</p></div><span class="spacer"></span>
+        <button class="btn" id="rp-export">${icon('download')}Export CSV</button></div>
+      <div class="card card-pad stack" style="gap:12px">
+        <div class="filters" id="rp-ranges"></div>
+        <div class="row wrap" style="gap:10px;align-items:flex-end">
+          <label class="field" style="margin:0"><span>From</span><input class="input" type="date" id="rp-from" max="${rpDay()}" /></label>
+          <label class="field" style="margin:0"><span>To</span><input class="input" type="date" id="rp-to" max="${rpDay()}" /></label>
+          <label class="field" style="margin:0;min-width:180px"><span>Campaign</span><select class="input" id="rp-camp"><option value="">All campaigns</option></select></label>
+          <label class="field grow" style="margin:0;min-width:200px"><span>Find a customer</span><input class="input" id="rp-q" maxlength="40" placeholder="Name or number" /></label></div></div>
+      <div id="rp-top" class="stack"><div class="skeleton" style="height:110px"></div></div>
+      <div class="card"><div class="card-body stack" style="padding-bottom:0"><div class="filters" id="rp-tabs"></div><div id="rp-bar"></div></div>
+        <div id="rp-rows" style="padding:8px 0"><div class="skeleton" style="height:260px;margin:16px"></div></div>
+        <div class="row wrap" id="rp-pages" style="gap:8px;padding:12px 20px"></div></div></div>`;
+    const reload = (over = {}) => { Object.assign(rp, { page: 1, sel: new Map() }, over); drawFilters(); loadReport(true); };
+    const drawFilters = () => {
+      $('#rp-from').value = rp.from; $('#rp-to').value = rp.to; $('#rp-camp').value = rp.campaign;
+      $('#rp-ranges').innerHTML = RP_RANGES().map(([k, l, a, b]) => `<button type="button" class="filter ${rp.from === a && rp.to === b ? 'active' : ''}" data-r="${k}">${l}</button>`).join('');
+    };
+    $('#rp-ranges').addEventListener('click', (e) => { const b = e.target.closest('[data-r]'); if (!b) return; const r = RP_RANGES().find((x) => x[0] === b.dataset.r); reload({ from: r[2], to: r[3], people: '' }); });
+    for (const k of ['from', 'to']) $(`#rp-${k}`).addEventListener('change', (e) => {
+      if (!e.target.value) { drawFilters(); return; }
+      const o = { [k]: e.target.value }; if (k === 'from' && o.from > rp.to) o.to = o.from; if (k === 'to' && o.to < rp.from) o.from = o.to;
+      reload({ ...o, people: '' });
+    });
+    $('#rp-camp').addEventListener('change', (e) => reload({ campaign: e.target.value }));
+    let typing = null;
+    $('#rp-q').addEventListener('input', (e) => { clearTimeout(typing); typing = setTimeout(() => { if ($('#rp')) reload({ q: e.target.value.trim() }); }, 350); });
+    $('#rp-export').addEventListener('click', exportReport);
+    $('#rp').addEventListener('click', (e) => {
+      const t = e.target.closest('[data-tab],[data-reason],[data-person],[data-go],[data-all],[data-resend]'); if (!t || e.target.closest('input[type=checkbox]')) return;
+      if (t.dataset.tab !== undefined) { const p = ['waiting', 'skipped'].includes(t.dataset.tab); return reload({ people: p ? t.dataset.tab : '', status: p ? 'all' : t.dataset.tab, reason: '' }); }
+      if (t.dataset.reason !== undefined) return reload({ people: '', status: 'failed', reason: rp.reason === t.dataset.reason ? '' : t.dataset.reason });
+      if (t.dataset.go) { rp.page += Number(t.dataset.go); loadReport(false); return; }
+      if (t.dataset.all !== undefined) { const on = rp.d.data.some((x) => x.again && !rp.sel.has(x.phone)); for (const x of rp.d.data) if (x.again) { if (on) rp.sel.set(x.phone, x.name); else rp.sel.delete(x.phone); } drawReportRows(); return; }
+      if (t.dataset.resend !== undefined) return sendAgain();
+      if (t.dataset.person !== undefined) showReportPerson(rp.d.data[Number(t.dataset.person)]);
+    });
+    $('#rp').addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('tr[data-person]')) { e.preventDefault(); showReportPerson(rp.d.data[Number(e.target.dataset.person)]); } });
+    $('#rp').addEventListener('change', (e) => { const x = e.target.dataset?.pick; if (x === undefined) return; const r = rp.d.data[Number(x)]; if (e.target.checked) rp.sel.set(r.phone, r.name); else rp.sel.delete(r.phone); drawReportBar(); });
+    drawFilters(); loadReport(true);
+    api('GET', `/campaigns/${state.tenantId}?limit=100`).then((r) => {
+      const el = $('#rp-camp'); if (!el) return;
+      el.innerHTML = `<option value="">All campaigns</option>${r.data.map((c) => `<option value="${esc(c._id)}">${esc(c.name)} · ${esc(rpTime(c.startAt))}</option>`).join('')}`; el.value = rp.campaign;
+    }).catch(() => {});
+    clearInterval(rpTimer);
+    rpTimer = setInterval(() => {
+      if (state.route.page !== 'report' || !$('#rp')) { clearInterval(rpTimer); return; }
+      if (document.visibilityState === 'visible' && !rp.sel.size && rp.page === 1) loadReport(false, true);
+    }, 30000);
+  }
+  const reportQuery = (extra = {}) => new URLSearchParams(Object.entries({ from: rp.from, to: rp.to, status: rp.status, reason: rp.reason, campaign: rp.campaign, q: rp.q, page: rp.page, ...extra }).filter(([, v]) => v !== '' && v != null)).toString();
+  async function loadReport(fresh, quiet = false) {
+    const seq = ++rpSeq; const tid = state.tenantId;
+    if (fresh) $('#rp-rows').innerHTML = '<div class="skeleton" style="height:260px;margin:16px"></div>';
+    try {
+      // The top (totals, reasons, hours) and, on the people tabs, the list itself.
+      const [top, people] = await Promise.all([fresh || quiet ? api('GET', `/campaigns/${tid}/report?${reportQuery(rp.people ? { status: 'all', reason: '', page: 1 } : {})}`) : rp.people ? null : api('GET', `/campaigns/${tid}/report?${reportQuery({ rows: 1 })}`),
+        rp.people ? api('GET', `/campaigns/${tid}/report?${reportQuery({ people: rp.people })}`) : null]);
+      if (seq !== rpSeq || !$('#rp')) return;
+      if (top?.totals) rp.top = top;
+      rp.d = people || top;
+      drawReportTop(); drawReportRows();
+    } catch (err) { if (seq === rpSeq && $('#rp-rows') && !quiet) $('#rp-rows').innerHTML = `<div class="banner red" style="margin:16px">${icon('alert')}<div>${esc(err.message)}</div></div>`; }
+  }
+  function drawReportTop() {
+    const T = rp.top; if (!T) return; const t = T.totals; const max = Math.max(1, ...T.hours.map((h) => h.sent));
+    const tile = (label, n, sub, tab) => `<button type="button" class="stat-chip rp-tile ${!rp.people && rp.status === tab && !rp.reason ? 'on' : ''}" data-tab="${tab}"><b>${bcNum(n)}</b><span>${label}</span><small>${sub}</small></button>`;
+    $('#rp-top').innerHTML = `<div class="stat-chips">${tile('Messages sent', t.sent, `to ${bcNum(t.people)} people`, 'all')}${tile('Delivered', t.delivered, `${rpPct(t.delivered, t.sent)} of sent · ${bcNum(t.reached)} people`, 'delivered')}${tile('Read', t.read, `${rpPct(t.read, t.delivered)} of delivered`, 'read')}${tile('Replied', t.replied, `${rpPct(t.replied, t.delivered)} of delivered`, 'replied')}${tile('Not delivered', t.failed, `${rpPct(t.failed, t.sent)} of sent`, 'failed')}
+        <button type="button" class="stat-chip rp-tile ${rp.people === 'waiting' ? 'on' : ''}" data-tab="waiting"><b>${bcNum(T.waiting)}</b><span>Still to send</span><small>now, all days</small></button></div>
+      ${t.sent ? `<div class="overview-grid"><div class="card"><div class="card-head"><div><h2>Why not delivered</h2><p>Tap a reason to see the people</p></div></div><div class="card-body stack">${T.reasons.length ? T.reasons.map((r) => `<button type="button" class="rp-reason ${rp.reason === r.group ? 'on' : ''}" data-reason="${esc(r.group)}"><span class="row" style="gap:8px"><strong class="grow">${esc(r.label)}</strong><span>${bcNum(r.n)} · ${rpPct(r.n, t.failed)}</span></span><span class="rp-meter"><i style="width:${(r.n / t.failed) * 100}%"></i></span><span class="hint">${esc(r.why)} <b>${esc(r.todo)}</b></span></button>`).join('') : '<p class="hint">Everything sent was accepted. Nothing failed.</p>'}</div></div>
+        <div class="card"><div class="card-head"><div><h2>What time they went</h2><p>Messages sent in each hour, India time</p></div></div><div class="card-body"><div class="rp-hours">${T.hours.map((h) => { const tip = `${hourLabel(h.hour)}: ${bcNum(h.sent)} sent, ${bcNum(h.delivered)} delivered, ${bcNum(h.failed)} not delivered`; return `<div class="rp-hour" tabindex="0" aria-label="${esc(tip)}" data-tip="${esc(tip)}"><span>${hourLabel(h.hour)}</span><span class="rp-meter"><i style="width:${(h.sent / max) * 100}%"></i></span><b>${bcNum(h.sent)}</b></div>`; }).join('')}</div></div></div></div>` : ''}`;
+    $('#rp-tabs').innerHTML = RP_TABS.map(([k, l, c]) => `<button type="button" class="filter ${!rp.people && rp.status === k ? 'active' : ''}" data-tab="${k}">${l} <span class="n">${bcNum(t[c])}</span></button>`).join('')
+      + [['waiting', 'Still to send', T.waiting], ['skipped', 'Never sent', T.skipped]].map(([k, l, n]) => `<button type="button" class="filter ${rp.people === k ? 'active' : ''}" data-tab="${k}">${l} <span class="n">${bcNum(n)}</span></button>`).join('');
+    $('#rp-export').disabled = !!rp.people || !t.sent;
+  }
+  const rpNext = (n) => (!n ? '' : n.kind === 'retry' ? `<span class="pill d-QUEUED">Will be tried again</span><div class="hint">after ${esc(rpTime(n.at))}</div>` : n.kind === 'later' ? `<span class="pill d-READ">${esc(n.text)}</span><div class="hint">${esc(rpTime(n.at))}</div>` : n.kind === 'paused' ? `<span class="pill d-QUEUED">${esc(n.text)}</span>` : `<span class="hint">${esc(n.text)}</span>`);
+  function drawReportBar() {
+    const el = $('#rp-bar'); if (!el) return; const can = (rp.d?.data || []).filter((x) => x.again).length;
+    el.innerHTML = can || rp.sel.size ? `<div class="row wrap" style="gap:8px"><button type="button" class="btn sm" data-all>${(rp.d.data || []).some((x) => x.again && !rp.sel.has(x.phone)) ? `Select all on this page (${bcNum(can)})` : 'Clear this page'}</button>
+      <button type="button" class="btn sm primary" data-resend ${rp.sel.size ? '' : 'disabled'}>${icon('send', 'sm')}Send again${rp.sel.size ? ` (${bcNum(rp.sel.size)})` : ''}</button><span class="hint">Opens Broadcast with these people. Nothing is sent until you tap Send there.</span></div>` : '';
+  }
+  function drawReportRows() {
+    const el = $('#rp-rows'); const D = rp.d; if (!el || !D) return;
+    const who = (x) => `<strong>${esc(x.name || 'No name')}</strong><div class="hint">+${esc(x.phone)}</div>`;
+    const box = (x, i) => (x.again ? `<input type="checkbox" data-pick="${i}" ${rp.sel.has(x.phone) ? 'checked' : ''} aria-label="Choose ${esc(x.name || x.phone)}" />` : '');
+    if (!D.data.length) el.innerHTML = `<div class="empty" style="padding:36px 12px"><span class="section-icon indigo">${icon('search', 'lg')}</span><h3>${rp.people === 'waiting' ? 'Nobody is waiting' : 'Nothing here'}</h3><p>${rp.people ? 'Everyone has been handled.' : 'No messages match. Try other days or clear the search.'}</p></div>`;
+    else if (rp.people) {
+      el.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th></th><th>Customer</th><th>Campaign</th><th>${rp.people === 'waiting' ? 'When' : 'Why'}</th><th>Last try</th></tr></thead><tbody>${D.data.map((x, i) => {
+        const when = x.campaignStatus === 'paused' ? 'When you resume the campaign' : x.nextAt && Date.parse(x.nextAt) > Date.now() ? `After ${rpTime(x.nextAt)}` : x.campaignStatus === 'scheduled' ? `Starts ${rpTime(x.startAt)}` : x.campaignStatus === 'waiting_hours' ? 'When sending hours start' : x.campaignStatus === 'waiting_limit' ? 'When the daily limit has room' : 'In line now';
+        return `<tr><td data-label="">${box(x, i)}</td><td data-label="Customer">${who(x)}</td><td data-label="Campaign">${esc(x.campaign)}</td><td data-label="${rp.people === 'waiting' ? 'When' : 'Why'}">${esc(rp.people === 'waiting' ? when : x.status === 'cancelled' ? 'Campaign cancelled' : x.why?.label || x.error || 'Not sent')}</td><td data-label="Last try">${x.attempts && x.why ? esc(x.why.label) : x.attempts ? 'Tried' : 'Not tried yet'}</td></tr>`; }).join('')}</tbody></table></div>`;
+    } else {
+      el.innerHTML = `<div class="table-wrap"><table class="table rp-table"><thead><tr><th></th><th>Customer</th><th>Status</th><th>Sent</th><th>Delivered</th><th>Read</th><th>Replied</th><th>Why / next</th><th>Campaign</th></tr></thead><tbody>${D.data.map((x, i) => {
+        const [l, k] = RP_STATUS[x.status] || [x.status, 'plain'];
+        // Old messages: we know it was delivered or read, but the time was not kept then.
+        const at = (t, yes) => (t ? esc(rpTime(t)) : yes ? '<span class="muted" title="The time was not kept for older messages">Yes</span>' : '—');
+        return `<tr data-person="${i}" tabindex="0" style="cursor:pointer" title="See the full history"><td data-label="">${box(x, i)}</td><td data-label="Customer">${who(x)}</td><td data-label="Status"><span class="pill ${k}">${esc(l)}</span></td><td data-label="Sent">${esc(rpTime(x.sentAt))}</td><td data-label="Delivered">${at(x.deliveredAt, ['delivered', 'read'].includes(x.status))}</td><td data-label="Read">${at(x.readAt, x.status === 'read')}</td><td data-label="Replied">${x.repliedAt ? esc(rpTime(x.repliedAt)) : '—'}</td><td data-label="Why / next">${x.why ? `<strong>${esc(x.why.label)}</strong><div>${rpNext(x.next)}</div>` : '—'}</td><td data-label="Campaign">${esc(x.campaign || '—')}</td></tr>`; }).join('')}</tbody></table></div>`;
+    }
+    const pages = Math.max(1, Math.ceil(D.total / D.size));
+    $('#rp-pages').innerHTML = D.total ? `<span class="muted small">${bcNum((rp.page - 1) * D.size + 1)}–${bcNum(Math.min(rp.page * D.size, D.total))} of ${bcNum(D.total)}</span><span class="spacer"></span><button class="btn sm" data-go="-1" ${rp.page <= 1 ? 'disabled' : ''}>Previous</button><span class="small">Page ${bcNum(rp.page)} of ${bcNum(pages)}</span><button class="btn sm" data-go="1" ${rp.page >= pages ? 'disabled' : ''}>Next</button>` : '';
+    drawReportBar(); hydrateIcons($('#rp'));
+  }
+  /** One customer: every try of the last three months, step by step. */
+  function showReportPerson(x) {
+    if (!x) return;
+    modal(`<div class="card-head"><span class="section-icon">${icon('user')}</span><div><h2>${esc(x.name || 'No name')}</h2><p>+${esc(x.phone)}</p></div></div>
+      <div class="card-body stack" id="rp-person" style="max-height:65vh;overflow:auto"><div class="skeleton" style="height:160px"></div></div>
+      <div class="modal-foot"><a class="btn" href="#/inbox/${esc(x.phone)}" data-close>${icon('chat', 'sm')}Open chat</a><button class="btn primary" data-close>Close</button></div>`, { wide: true, onMount: async (root) => {
+      const box = $('#rp-person', root);
+      try {
+        const r = await api('GET', `/campaigns/${state.tenantId}/report?${new URLSearchParams({ from: rpDay(-89), to: rpDay(), phone: x.phone, rows: 1 })}`);
+        const step = (label, t, kind, note = '') => `<li class="${kind}"><strong>${label}</strong> <span class="muted">${t ? `${esc(rpTime(t))} · ${esc(rpClock(t))}` : esc(note)}</span></li>`;
+        box.innerHTML = r.data.map((m) => `<div class="card card-pad stack" style="gap:8px"><div class="row wrap" style="gap:8px"><strong class="grow">${esc(m.campaign || 'Broadcast')}</strong><span class="pill ${(RP_STATUS[m.status] || [])[1] || 'plain'}">${esc((RP_STATUS[m.status] || [m.status])[0])}</span></div>
+          ${m.text ? `<div class="hint" style="white-space:pre-wrap">${esc(m.text.slice(0, 300))}</div>` : ''}
+          <ul class="rp-steps">${step('Sent', m.sentAt, 'ok')}${['delivered', 'read'].includes(m.status) ? step('Delivered', m.deliveredAt, 'ok', 'time not kept') : ''}${m.status === 'read' ? step('Read', m.readAt, 'ok', 'time not kept') : ''}${m.repliedAt ? step('Replied', m.repliedAt, 'ok') : ''}${m.status === 'sent' ? step('Waiting', null, 'wait', 'WhatsApp has it; the phone may be off') : ''}${m.status === 'failed' ? step('Not delivered', m.failedAt, 'bad', 'time not kept') : ''}${m.next?.kind === 'retry' ? step('Will be tried again after', m.next.at, 'wait') : ''}</ul>
+          ${m.why ? `<div class="banner amber">${icon('info')}<div><strong>${esc(m.why.label)}.</strong> ${esc(m.why.why)}<br>${esc(m.why.todo)}${m.next ? `<br><b>${esc(m.next.text)}${m.next.at ? ` (${esc(rpTime(m.next.at))})` : ''}</b>` : ''}<details><summary class="small">WhatsApp's exact message</summary><code>${esc(m.error || '')}</code></details></div></div>` : ''}</div>`).join('') || '<p class="hint">Nothing in the last three months.</p>';
+        hydrateIcons(box);
+      } catch (err) { box.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+    } });
+  }
+  function sendAgain() {
+    if (!rp.sel.size) return;
+    if (rp.sel.size > 500) { toast('Up to 500 at a time', 'Choose fewer people, or export a CSV and import it on Broadcast.', { kind: 'warn' }); return; }
+    state.bcAgain = { tenantId: state.tenantId, people: [...rp.sel].map(([phone, name]) => ({ phone, name })) };
+    location.hash = '#/broadcast';
+  }
+  async function exportReport() {
+    const b = $('#rp-export'); b.disabled = true;
+    try {
+      const res = await authFetch(`${API}/campaigns/${state.tenantId}/report?${reportQuery({ export: 1, page: '' })}`);
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Request failed (${res.status})`);
+      const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob()); a.download = `delivery-report-${rp.from}${rp.to === rp.from ? '' : `-to-${rp.to}`}.csv`;
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); toast('Report exported');
+    } catch (err) { toast('Could not export', err.message, { kind: 'error' }); }
+    b.disabled = false;
+  }
+
   let bc = null;
 
   function renderBroadcast() {
@@ -2308,12 +2520,15 @@
               <button class="btn primary" id="send-broadcast" disabled style="height:42px">${icon('send')}Send broadcast</button>
               <div id="broadcast-result"></div></div></div>
           <div class="card"><div class="card-head"><span class="section-icon blue">${icon('megaphone')}</span><div><h2>Campaigns</h2><p>Live: sent, delivered, read, replied and visits booked</p></div><span class="spacer"></span><button class="btn sm" id="q-refresh">${icon('refresh', 'sm')}Refresh</button></div><div class="card-body stack" id="bc-campaigns"><div class="skeleton" style="height:120px"></div></div></div>
-        </div></div></div>`;
+        </div></div>
+      <div class="card" style="margin-top:16px"><div class="card-head"><span class="section-icon">${icon('calendar')}</span><div><h2>Day by day</h2><p>How many were sent each day, at what time, and how many are left</p></div><span class="spacer"></span><a class="btn sm" href="#/report/today">${icon('list', 'sm')}Full report</a></div><div class="card-body stack" id="bc-days"><div class="skeleton" style="height:120px"></div></div></div></div>`;
+    bcData.days = null; bcData.daysAt = 0;
     let file = null;
     const blocked = (x) => x.state === 'optedOut' || x.state === 'invalid';
     const manual = []; // [{ name, phone }] typed in by hand
     let previewSeq = 0;
     bc = { contacts: null, sel: new Set(), filter: 'all', search: '', summary: null };
+    const again = new Set(); // chosen on the delivery report ("Send again"): ticked although they got one before
     const hasInput = () => !!file || manual.length > 0;
     const manualField = () => (manual.length ? { manual: JSON.stringify(manual) } : {});
     const toDigits = (p) => { let d = String(p).replace(/\D/g, ''); if (d.length === 10) d = '91' + d; else if (d.length === 11 && d[0] === '0') d = '91' + d.slice(1); return d.length >= 11 && d.length <= 15 ? d : null; };
@@ -2369,7 +2584,7 @@
         if (seq !== previewSeq) return; // a newer change is loading
         bc.contacts = res.data; bc.summary = res.summary; if (res.limit) bcData.limit = res.limit;
         // Keep earlier ticks; anyone new to the list is ticked only if they never got a broadcast.
-        bc.sel = new Set(res.data.filter((x) => !blocked(x) && (prevKnown.has(x.phone) ? prevSel.has(x.phone) : x.state === 'new')).map((x) => x.phone));
+        bc.sel = new Set(res.data.filter((x) => !blocked(x) && (prevKnown.has(x.phone) ? prevSel.has(x.phone) : x.state === 'new' || again.has(x.phone))).map((x) => x.phone));
         drawMsg(); drawContacts();
       } catch (err) {
         if (seq !== previewSeq) return;
@@ -2460,16 +2675,22 @@
         log(`Campaign started: ${s.enqueued} people.`, 'success');
         $('#csv-file').value = ''; file = null; manual.length = 0; drawManual(); bc.contacts = null; bc.sel = new Set(); bc.summary = null; $('#csv-picked').innerHTML = ''; $('#csv-contacts').innerHTML = '';
         if (bcData.msg) { bcData.msg.name = ''; bcData.msg.when = 'now'; bcData.msg.startAt = ''; }
-        drawMsg(); await loadCampaigns();
+        drawMsg(); bcData.daysAt = 0; await loadCampaigns();
       } catch (err) {
         $('#broadcast-result').innerHTML = `<div class="banner red">${icon('alert')}<div>${esc(err.message)}</div></div>`;
         hydrateIcons($('#broadcast-result'));
         log(`Broadcast failed: ${err.message}`, 'error');
       } finally { btn.innerHTML = `${icon('send')}Send broadcast`; updateSendButton(); }
     });
-    $('#q-refresh').addEventListener('click', loadCampaigns);
+    $('#q-refresh').addEventListener('click', () => { bcData.daysAt = 0; loadCampaigns(); });
     wireMsg(); wireCampaigns();
     loadCampaigns();
+    if (state.bcAgain?.tenantId === state.tenantId) {
+      for (const p of state.bcAgain.people) { again.add(p.phone); manual.push({ name: p.name || '', phone: `+${p.phone}` }); }
+      drawManual(); refreshPreview();
+      toast('Added to the send list', 'Check the message and the list, then tap Send broadcast.');
+    }
+    state.bcAgain = null;
     loadTemplates().then(() => { drawMsg(); drawSendSummary(); });
   }
   function wireDropzone(zone, input, onFile) {
@@ -3367,13 +3588,31 @@
     try { const { apiKey } = await api('POST', `/tenants/${t._id}/rotate-key`); showKey(`New key for ${t.businessName}`, apiKey); log(`API key rotated for ${t.businessName}.`, 'warn'); }
     catch (err) { toast('Could not rotate key', err.message, { kind: 'error' }); }
   }
-  function showKey(title, key) {
-    modal(`<div class="card-head"><span class="section-icon">${icon('key')}</span><div><h2>${esc(title)}</h2><p>Copy it now — it will not be shown again.</p></div></div>
-      <div class="card-body stack"><div class="key-reveal"><code>${esc(key)}</code><button class="btn sm" id="copy-key">${icon('copy', 'sm')}Copy</button></div>
-      <span class="hint">Share it privately with the business. They sign in to this dashboard with it.</span></div>
+  function showKey(title, key, { sub = 'Copy it now — it will not be shown again.', hint = 'Share it privately with the business. They sign in to this dashboard with it.' } = {}) {
+    modal(`<div class="card-head"><span class="section-icon">${icon('key')}</span><div><h2>${esc(title)}</h2><p>${esc(sub)}</p></div></div>
+      <div class="card-body stack"><div class="key-reveal"><code id="key-text">${esc(key)}</code><button class="btn sm" type="button" id="copy-key">${icon('copy', 'sm')}Copy</button><button class="btn sm" type="button" id="toggle-key" aria-pressed="false">Hide</button></div>
+      <span class="hint">${esc(hint)}</span></div>
       <div class="modal-foot"><button class="btn primary" data-close>Done</button></div>`, {
-      onMount: (root) => $('#copy-key', root).addEventListener('click', async () => { try { await navigator.clipboard.writeText(key); toast('Key copied'); } catch { toast('Copy failed — select the key and copy it manually', '', { kind: 'warn' }); } }),
+      sticky: true, // stays until Done, whatever is redrawn behind it
+      onMount: (root) => {
+        $('#copy-key', root).addEventListener('click', async () => { try { await navigator.clipboard.writeText(key); toast('Key copied'); } catch { toast('Copy failed — select the key and copy it manually', '', { kind: 'warn' }); } });
+        $('#toggle-key', root).addEventListener('click', (e) => {
+          const hide = e.currentTarget.getAttribute('aria-pressed') !== 'true';
+          e.currentTarget.setAttribute('aria-pressed', String(hide));
+          e.currentTarget.textContent = hide ? 'Show' : 'Hide';
+          $('#key-text', root).textContent = hide ? '•'.repeat(24) : key;
+        });
+      },
     });
+  }
+
+  /** A person's key, as often as needed: the owner's / admin's "Show key", or your own ("My key"). */
+  async function showMemberKey(scope, id) {
+    const own = id === state.auth?.memberId;
+    try {
+      const r = await api('POST', own ? '/me/key' : `/team/${scope}/${id}/key`);
+      showKey(own ? 'Your key' : `Key for ${r.name}`, r.key, { sub: own ? 'You sign in to this dashboard with it.' : 'They sign in to this dashboard with it.', hint: own ? 'Keep it private. Anyone with it can sign in as you.' : 'Send it to them privately. Looking at a key is recorded under “Who did what”.' });
+    } catch (x) { toast('Could not show the key', x.message, { kind: 'error' }); }
   }
 
   // ============================================================
@@ -3532,13 +3771,12 @@
                 ${scope !== 'admin' ? `<td data-label="Leads">${((w) => `<a href="#/leads" data-see="${esc(m.id)}">${w.open} open</a>${w.waiting ? ` · <span class="pill d-FAILED">${w.waiting} waiting</span>` : ''}<br><span class="muted small">${w.won} won of ${w.total}</span>`)(d.workload?.[m.id] || { open: 0, waiting: 0, won: 0, total: 0 })}</td>
                 <td data-label="New leads">${m.role === 'agent' ? `<label class="switch" title="Away: gets no new leads (their own leads stay theirs)"><input type="checkbox" data-available="${esc(m.id)}" ${m.available !== false ? 'checked' : ''} /><span class="track"></span>${m.available !== false ? 'Available' : 'Away'}</label>` : '<span class="muted small">Sees all</span>'}</td>` : ''}
                 <td data-label="2-step">${m.twoStep ? '<span class="pill d-READ">On</span>' : '<span class="pill plain">Off</span>'}</td><td data-label="Last active">${esc(when(m.lastUsedAt))}</td>
-                <td>${m.id === me.memberId || isManager() ? '' : `<button class="btn sm ghost danger" data-revoke="${esc(m.id)}">${icon('trash', 'sm')}Remove</button>`}</td></tr>`).join('')}
+                <td><div class="row wrap" style="gap:6px">${m.id === me.memberId || !isManager() ? (m.hasKey ? `<button class="btn sm" data-show-key="${esc(m.id)}">${icon('key', 'sm')}Show key</button>` : '<span class="muted small" title="Made before keys were kept. It can be shown after their next sign-in.">Key after next sign-in</span>') : ''}${m.id === me.memberId || isManager() ? '' : `<button class="btn sm ghost danger" data-revoke="${esc(m.id)}">${icon('trash', 'sm')}Remove</button>`}</div></td></tr>`).join('')}
             </tbody></table></div>` : '<p class="muted">No personal keys yet — everyone uses the shared key. Add each person below.</p>'}
             ${isManager() ? `<p class="muted small">Only the business owner can add or remove people.</p>` : `<form id="team-add" class="row wrap" style="gap:8px;align-items:flex-end">
               <label class="field" style="flex:1;min-width:160px"><span>Name</span><input class="input" name="name" maxlength="60" required placeholder="e.g. Ravi (sales)" /></label>
               <label class="field" style="width:auto"><span>Role</span><select name="role" style="width:auto"><option value="agent">Agent — own leads: chats, calls, follow-ups</option><option value="manager">Manager — all leads, broadcasts, CSV, schedule, flow</option><option value="owner">Owner — everything, incl. people and keys</option></select></label>
               <button class="btn primary">${icon('plus', 'sm')}Add person</button></form>`}
-            <div id="team-new-key"></div>
           </div></div>
         ${scope !== 'admin' ? sharingCard(d, people) : ''}
         ${scope !== 'admin' && !isManager() ? `<div class="card"><div class="card-head"><span class="section-icon amber">${icon('key')}</span><div><h2>Shared business key</h2><p>${d.sharedKeyOn ? 'On — anyone with it can sign in. Turn it off once everyone has a personal key.' : 'Off — only personal keys work.'}</p></div></div>
@@ -3557,14 +3795,13 @@
       e.preventDefault(); const f = e.currentTarget;
       try {
         const { key, member } = await api('POST', `/team/${scope}`, { name: f.name.value.trim(), role: f.role.value });
-        $('#team-new-key').innerHTML = `<div class="banner green">${icon('key')}<div><strong>Key for ${esc(member.name)} — copy it now, it is shown only once.</strong>
-          <div class="row" style="gap:8px;margin-top:8px"><input class="input" readonly value="${esc(key)}" id="new-key" /><button class="btn" id="copy-key" type="button">${icon('copy', 'sm')}Copy</button></div>
-          <span class="hint">Send it to them privately. They sign in with it and can then turn on 2-step sign-in.</span></div></div>`;
-        hydrateIcons($('#team-new-key'));
-        $('#copy-key').addEventListener('click', () => { navigator.clipboard?.writeText(key); toast('Key copied'); });
         f.reset();
+        // A window of its own: the team page is redrawn when the live update about the new person arrives.
+        showKey(`Key for ${member.name}`, key, { sub: 'They sign in to this dashboard with it.', hint: 'Send it to them privately. You can see it again with “Show key”, and they can with “My key”.' });
+        if (scope === 'admin') renderTeam(); // staff changes send no live update
       } catch (x) { toast('Could not add', x.message, { kind: 'error' }); }
     });
+    $$('[data-show-key]').forEach((b) => b.addEventListener('click', () => showMemberKey(scope, b.dataset.showKey)));
     $$('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
       if (!confirm('Remove this person? Their key stops working and they are signed out everywhere. Their open leads go back to the owners (and are shared out to the other agents if sharing is on).')) return;
       try { const r = await api('DELETE', `/team/${scope}/${b.dataset.revoke}`); toast('Removed', r.released ? `${r.released} lead(s) moved${r.shared ? ` — ${r.shared} shared out to the other agents` : ' back to the owners'}.` : ''); await loadTeam(); renderTeam(); } catch (x) { toast('Could not remove', x.message, { kind: 'error' }); }

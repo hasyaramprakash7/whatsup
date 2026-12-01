@@ -191,8 +191,8 @@ export function rowToMessage(r) {
 export async function insertMessage(env, m) {
   const id = newId();
   const created = nowIso();
-  await env.DB.prepare(`INSERT INTO messages (id, tenant_id, phone, direction, sent_by, type, text, meta, wa_message_id, status, error, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, m.tenantId, m.phone, m.direction, m.sentBy, m.type, m.text || '', m.meta ? JSON.stringify(m.meta) : null, m.waMessageId || null, m.status, m.error || null, created).run();
+  await env.DB.prepare(`INSERT INTO messages (id, tenant_id, phone, direction, sent_by, type, text, meta, wa_message_id, status, error, created_at, campaign_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, m.tenantId, m.phone, m.direction, m.sentBy, m.type, m.text || '', m.meta ? JSON.stringify(m.meta) : null, m.waMessageId || null, m.status, m.error || null, created, m.campaignId || null).run();
   return { _id: id, tenantId: m.tenantId, phone: m.phone, direction: m.direction, sentBy: m.sentBy, type: m.type, text: m.text || '', meta: m.meta || null, waMessageId: m.waMessageId || null, status: m.status, error: m.error || null, createdAt: created };
 }
 
@@ -214,15 +214,19 @@ export async function recentTurns(env, tenantId, phone, limit = 12) {
 
 const STATUS_RANK = { sent: 1, delivered: 2, read: 3 };
 /** Applies a delivery status to a stored message; returns it if it changed. Never moves backwards. */
-export async function applyMessageStatus(env, tenantId, waMessageId, status, error) {
+export async function applyMessageStatus(env, tenantId, waMessageId, status, error, at = nowIso()) {
   const s = String(status).toLowerCase();
   if (s === 'failed') {
-    return rowToMessage(await env.DB.prepare("UPDATE messages SET status = 'failed', error = ? WHERE tenant_id = ? AND wa_message_id = ? RETURNING *").bind(error || 'Failed', tenantId, waMessageId).first());
+    return rowToMessage(await env.DB.prepare("UPDATE messages SET status = 'failed', error = ?, failed_at = ? WHERE tenant_id = ? AND wa_message_id = ? RETURNING *").bind(error || 'Failed', at, tenantId, waMessageId).first());
   }
   if (!STATUS_RANK[s]) return null;
   const earlier = Object.keys(STATUS_RANK).filter((k) => STATUS_RANK[k] < STATUS_RANK[s]);
-  return rowToMessage(await env.DB.prepare(`UPDATE messages SET status = ? WHERE tenant_id = ? AND wa_message_id = ? AND status IN (${earlier.map(() => '?').join(',')}) RETURNING *`)
-    .bind(s, tenantId, waMessageId, ...earlier).first());
+  // Read means delivered too; a "delivered" that arrives after "read" only corrects the time.
+  const times = s === 'read' ? ', read_at = ?, delivered_at = COALESCE(delivered_at, ?)' : s === 'delivered' ? ', delivered_at = ?' : '';
+  const row = await env.DB.prepare(`UPDATE messages SET status = ?${times} WHERE tenant_id = ? AND wa_message_id = ? AND status IN (${earlier.map(() => '?').join(',') || "''"}) RETURNING *`)
+    .bind(s, ...(s === 'read' ? [at, at] : s === 'delivered' ? [at] : []), tenantId, waMessageId, ...earlier).first();
+  if (!row && s === 'delivered') await env.DB.prepare("UPDATE messages SET delivered_at = ? WHERE tenant_id = ? AND wa_message_id = ? AND status = 'read' AND (delivered_at IS NULL OR delivered_at > ?)").bind(at, tenantId, waMessageId, at).run();
+  return rowToMessage(row);
 }
 
 // ---------- AI usage cap ----------

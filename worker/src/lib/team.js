@@ -25,7 +25,8 @@ export function ensureTeamTables(env) {
       env.DB.prepare('CREATE INDEX IF NOT EXISTS audit_log_tenant_at ON audit_log (tenant_id, at)'),
     ]).then(async () => {
       // Sharing leads (migrations/0013_lead_assignment.sql); added here too for databases made before it.
-      for (const col of ['available INTEGER NOT NULL DEFAULT 1', 'last_assigned_at TEXT']) {
+      // key_enc: migrations/0018_member_keys.sql.
+      for (const col of ['available INTEGER NOT NULL DEFAULT 1', 'last_assigned_at TEXT', 'key_enc TEXT']) {
         await env.DB.prepare(`ALTER TABLE team_members ADD COLUMN ${col}`).run().catch(() => {}); // already there
       }
     }).catch((err) => { ready.delete(env.DB); throw err; }));
@@ -34,15 +35,15 @@ export function ensureTeamTables(env) {
 }
 
 // ---------- members ----------
-const publicMember = (r) => r && ({ id: r.id, tenantId: r.tenant_id, name: r.name, role: r.role, twoStep: !!r.totp_on, createdAt: r.created_at, lastUsedAt: r.last_used_at, revokedAt: r.revoked_at, available: r.available !== 0, lastAssignedAt: r.last_assigned_at || null });
+const publicMember = (r) => r && ({ id: r.id, tenantId: r.tenant_id, name: r.name, role: r.role, twoStep: !!r.totp_on, createdAt: r.created_at, lastUsedAt: r.last_used_at, revokedAt: r.revoked_at, available: r.available !== 0, lastAssignedAt: r.last_assigned_at || null, hasKey: !!r.key_enc });
 
-/** A new person's key (shown once). tenantId null = staff with admin access to every business. */
+/** A new person's key (kept encrypted, so it can be shown again: memberKey). tenantId null = staff with admin access to every business. */
 export async function createMember(env, { tenantId, name, role, createdBy }) {
   await ensureTeamTables(env);
   const key = MEMBER_KEY_PREFIX + b64u(crypto.getRandomValues(new Uint8Array(32)));
   const id = crypto.randomUUID();
-  await env.DB.prepare('INSERT INTO team_members (id, tenant_id, name, role, key_hash, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .bind(id, tenantId || null, name, role, await sha256Hex(key), now(), createdBy || null).run();
+  await env.DB.prepare('INSERT INTO team_members (id, tenant_id, name, role, key_hash, key_enc, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, tenantId || null, name, role, await sha256Hex(key), await encryptToken(secretKey(env), key), now(), createdBy || null).run();
   return { key, member: publicMember(await env.DB.prepare('SELECT * FROM team_members WHERE id = ?').bind(id).first()) };
 }
 export async function listMembers(env, tenantId) {
@@ -57,10 +58,19 @@ export async function getMember(env, id) {
 export async function memberByKey(env, key) {
   await ensureTeamTables(env);
   const r = await env.DB.prepare('SELECT * FROM team_members WHERE key_hash = ? AND revoked_at IS NULL').bind(await sha256Hex(key)).first();
+  // People added before keys were kept: keep it now, so it can be shown from here on.
+  if (r && !r.key_enc) {
+    try { await env.DB.prepare('UPDATE team_members SET key_enc = ? WHERE id = ? AND key_enc IS NULL').bind(await encryptToken(secretKey(env), key), r.id).run(); } catch { /* signing in must still work */ }
+  }
   if (r && (!r.last_used_at || Date.now() - new Date(r.last_used_at).getTime() > 10 * 60000)) {
     await env.DB.prepare('UPDATE team_members SET last_used_at = ? WHERE id = ?').bind(now(), r.id).run().catch(() => {});
   }
   return r;
+}
+/** The person's key, or null when it was never kept (added before this, not signed in since) or they were removed. */
+export async function memberKey(env, m) {
+  if (!m || m.revoked_at || !m.key_enc) return null;
+  return decryptToken(secretKey(env), m.key_enc);
 }
 /** Agent away / back: an away agent gets no new leads (their own leads stay theirs). */
 export async function setAvailable(env, id, available) {
@@ -68,7 +78,7 @@ export async function setAvailable(env, id, available) {
   await env.DB.prepare('UPDATE team_members SET available = ? WHERE id = ?').bind(available ? 1 : 0, id).run();
 }
 export async function revokeMember(env, id) {
-  await env.DB.prepare('UPDATE team_members SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').bind(now(), id).run();
+  await env.DB.prepare('UPDATE team_members SET revoked_at = ?, key_enc = NULL WHERE id = ? AND revoked_at IS NULL').bind(now(), id).run();
 }
 /** The auth object a member's key or session gives. */
 export const memberAuth = (m, tenantName = null) => (m.tenant_id
@@ -196,6 +206,7 @@ export function describeAction(method, path) {
 /** What a manager may not do: add / remove people, keys, the WhatsApp account, deleting a customer's data. */
 export function managerMayDo(method, path) {
   if (method === 'GET') return true;
+  if (/^\/api\/team\/[^/]+\/[^/]+\/key$/.test(path)) return false; // other people's keys (their own: /api/me/key)
   if (/^\/api\/team\/[^/]+(\/[^/]+)?$/.test(path)) return method === 'PATCH'; // away / back only
   if (/^\/api\/tenants\/[^/]+\/(rotate-key|shared-key\/off|meta-setup|meta-profile-photo)$/.test(path)) return false;
   if (method === 'DELETE' && /^\/api\/chats\/[^/]+\/\d+$/.test(path)) return false;

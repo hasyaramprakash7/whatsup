@@ -18,12 +18,13 @@ import { forgetCustomer, applyRetention } from './lib/privacy.js';
 import { runBackup, lastBackup } from './lib/backup.js';
 import { archiveOld } from './lib/archive.js';
 import { forwardWebhook, otherCells, FORWARDED } from './lib/cells.js';
-import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, revokeMember, memberAuth, setAvailable,
+import { MEMBER_KEY_PREFIX, SESSION_PREFIX, ROLES, createMember, listMembers, getMember, memberByKey, memberKey, revokeMember, memberAuth, setAvailable,
   startTwoStep, confirmTwoStep, checkTwoStep, disableTwoStep, signSession, verifySession, audit, recentActivity, describeAction, agentMayDo, managerMayDo } from './lib/team.js';
 import { TEMPLATES, flowFromTemplate, getTemplate, personalizeFlow } from './lib/templates.js';
 import { WhatsAppClient } from './lib/whatsapp.js';
+import { cleanFilter, reportSummary, reportRows, reportCount, reportPeople, reportCsv } from './lib/report.js';
 import { sendingSettings, dailyLimit, usage, sendingWindow, daysNeeded, costEach, cleanSending, templateShape, cleanParams, createCampaign, getCampaign, listCampaigns, listRecipients,
-  setCampaignStatus, pauseAll, applyRecipientStatus, refreshMetaLimits, PAUSE_REASONS } from './lib/campaigns.js';
+  dailyHistory, waitingQueue, recentSends, planSending, siteDay, setCampaignStatus, pauseAll, applyRecipientStatus, refreshMetaLimits, PAUSE_REASONS } from './lib/campaigns.js';
 import { outboundRecorder, publish } from './lib/chatlog.js';
 import { aiDecide } from './lib/ai.js';
 import { MEDIA_FILE, moveInboundToPrivate } from './lib/media.js';
@@ -107,7 +108,7 @@ app.use('/api/*', async (c, next) => {
   c.set('auth', auth);
   await next();
   // Activity log: every change, with who made it.
-  if (c.req.method !== 'GET' && c.res.status < 400 && !/^\/api\/(push|ws-ticket|me)\//.test(c.req.path) && !/\/read$/.test(c.req.path) && !/\/(preview|ai-test|translate)$/.test(c.req.path)) {
+  if (c.req.method !== 'GET' && c.res.status < 400 && !/^\/api\/(push|ws-ticket|me)\//.test(c.req.path) && !/^\/api\/team\/[^/]+\/[^/]+\/key$/.test(c.req.path) && !/\/read$/.test(c.req.path) && !/\/(preview|ai-test|translate)$/.test(c.req.path)) {
     const seg = c.req.path.split('/')[3];
     c.executionCtx.waitUntil(audit(c.env, auth, describeAction(c.req.method, c.req.path), '', isId(seg) ? seg : auth.tenantId || null));
   }
@@ -239,12 +240,12 @@ async function applyStatus(env, tenant, s) {
   const err = s.errors?.[0];
   const errorText = err ? `${err.code}: ${err.error_data?.details || err.message || err.title || 'Unknown error'}` : null;
   const at = s.timestamp ? new Date(Number(s.timestamp) * 1000).toISOString() : nowIso();
-  const msg = await applyMessageStatus(env, tenant._id, s.id, s.status, errorText);
+  const msg = await applyMessageStatus(env, tenant._id, s.id, s.status, errorText, at);
   const camp = await applyRecipientStatus(env, tenant._id, s.id, s.status, err).catch((e) => { console.warn('[Campaigns] status failed:', e.message); return null; });
   if (camp?.action === 'opted_out') await updateLeads(env, tenant._id, 'phone = ?', [camp.phone], { status: 'COLD' });
   if (camp?.action?.startsWith('pause_')) {
     const reason = camp.action.slice(6);
-    if (await pauseAll(env, tenant._id, reason)) {
+    if (await pauseAll(env, tenant._id, reason) || camp.paused) {
       await env.HUB.get(env.HUB.idFromName(tenant._id)).notify(tenant._id, 'broadcast', { title: '⏸️ Broadcast paused', body: `${PAUSE_REASONS[reason]} (${camp.error})`.slice(0, 180), url: '/#/broadcast', tag: 'campaign-paused' }).catch(() => {});
     }
   }
@@ -820,14 +821,17 @@ app.post('/api/leads/:tid/preview', tenantAccess(), async (c) => {
 async function limitInfo(c, tenant) {
   const s = sendingSettings(tenant);
   const lim = dailyLimit(tenant);
-  const { used, freesAt } = await usage(c.env, tenant._id);
+  const [{ used, freesAt }, { waiting, paused }] = await Promise.all([usage(c.env, tenant._id, Date.now(), lim.limit), waitingQueue(c.env, tenant._id)]);
+  // Room again at freesAt — or when the sending hours start, if that is during the night.
+  const at = freesAt ? sendingWindow(freesAt, s, c.env.SITE_UTC_OFFSET) : null;
+  const nextRoomAt = !freesAt ? null : at.open ? freesAt : at.nextOpenAt;
   const win = sendingWindow(Date.now(), s, c.env.SITE_UTC_OFFSET);
   const unlimited = !Number.isFinite(lim.limit);
   return {
     limit: unlimited ? null : lim.limit, unlimited, mode: lim.mode, manualLimit: s.manualLimit ?? null,
     metaLimit: lim.meta == null ? null : Number.isFinite(lim.meta) ? lim.meta : 'unlimited', aboveMeta: lim.aboveMeta,
     quality: s.quality || null, metaCheckedAt: s.metaCheckedAt || null,
-    used, room: unlimited ? null : Math.max(lim.limit - used, 0), freesAt: freesAt ? new Date(freesAt).toISOString() : null,
+    used, room: unlimited ? null : Math.max(lim.limit - used, 0), freesAt: nextRoomAt ? new Date(nextRoomAt).toISOString() : null, waiting, paused,
     startHour: s.startHour, endHour: s.endHour, open: win.open, nextOpenAt: win.nextOpenAt ? new Date(win.nextOpenAt).toISOString() : null,
     costMarketing: s.costMarketing, costUtility: s.costUtility,
   };
@@ -860,6 +864,36 @@ app.get('/api/campaigns/:tid', tenantAccess(), async (c) => {
   if (!tenant) return fail(c, 404, 'Not found');
   const [campaigns, limit] = await Promise.all([listCampaigns(c.env, tenant._id, { limit: Math.min(parseInt(c.req.query('limit'), 10) || 30, 100) }), limitInfo(c, tenant)]);
   return c.json({ success: true, data: campaigns, limit, reasons: PAUSE_REASONS });
+});
+
+/** Day by day: what was sent and when (last 14 days), today, and the coming days for everyone still waiting. */
+app.get('/api/campaigns/:tid/days', tenantAccess(), async (c) => {
+  const tenant = await getTenant(c.env, c.req.param('tid'));
+  if (!tenant) return fail(c, 404, 'Not found');
+  const now = Date.now(); const offset = c.env.SITE_UTC_OFFSET; const settings = sendingSettings(tenant);
+  const [history, { queue, waiting, paused }, recent] = await Promise.all([dailyHistory(c.env, tenant._id, { offset, now }), waitingQueue(c.env, tenant._id, now), recentSends(c.env, tenant._id, now)]);
+  const plan = planSending({ now, queue, recent, limit: dailyLimit(tenant).limit, settings, offset });
+  return c.json({ success: true, today: siteDay(now, offset), history, plan, waiting, paused });
+});
+
+/** The delivery report: every message of the chosen days — who, when, delivered or not, why, and what happens next. */
+app.get('/api/campaigns/:tid/report', tenantAccess(), async (c) => {
+  const tid = c.req.param('tid'); const q = c.req.query(); const offset = c.env.SITE_UTC_OFFSET; const size = 50;
+  const { value: f, error } = cleanFilter(q, { offset });
+  if (error) return fail(c, 400, error);
+  if (['waiting', 'skipped'].includes(q.people)) {
+    const r = await reportPeople(c.env, tid, q.people, { campaign: f.campaign, search: f.search, page: f.page, limit: size });
+    return c.json({ success: true, data: r.data, total: r.total, page: f.page, size });
+  }
+  if (q.export === '1') {
+    const csv = await reportCsv(c.env, tid, f, offset);
+    await audit(c.env, c.get('auth'), 'Exported the delivery report', `${f.from} – ${f.to}`, tid);
+    return c.body('\uFEFF' + csv, 200, { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store' });
+  }
+  const [rows, total, summary, waiting, skipped] = await Promise.all([reportRows(c.env, tid, f, offset, { limit: size }), reportCount(c.env, tid, f, offset),
+    q.rows === '1' ? null : reportSummary(c.env, tid, f, offset),
+    q.rows === '1' ? null : reportPeople(c.env, tid, 'waiting', { campaign: f.campaign, search: f.search, limit: 1 }), q.rows === '1' ? null : reportPeople(c.env, tid, 'skipped', { campaign: f.campaign, search: f.search, limit: 1 })]);
+  return c.json({ success: true, data: rows, total, page: f.page, size, today: siteDay(Date.now(), offset), ...(summary || {}), waiting: waiting?.total, skipped: skipped?.total });
 });
 
 app.get('/api/campaigns/:tid/:cid/recipients', tenantAccess(), async (c) => {
@@ -975,7 +1009,7 @@ app.post('/api/campaigns/:tid', tenantAccess(), async (c) => {
   await c.env.HUB.get(c.env.HUB.idFromName(tid)).kick(tid);
   summary.enqueued = toSend.length;
   const lim = await limitInfo(c, tenant);
-  const days = lim.unlimited ? 1 : daysNeeded(toSend.length, lim.room, lim.limit);
+  const days = lim.unlimited ? 1 : daysNeeded(Math.max(lim.waiting, toSend.length), lim.room, lim.limit);
   const [campaign] = await listCampaigns(c.env, tid, { ids: [cid] });
   return c.json({ success: true, message: `Campaign started: ${toSend.length.toLocaleString('en-IN')} people${days > 1 ? `, over about ${days} days (daily limit ${lim.limit.toLocaleString('en-IN')})` : ''}.`, summary, days, campaign, invalidSamples: invalid.slice(0, 10) }, 202);
 });
@@ -1138,6 +1172,26 @@ app.post('/api/me/available', async (c) => {
 app.get('/api/me', async (c) => {
   const m = c.get('auth').memberId ? await getMember(c.env, c.get('auth').memberId) : null;
   return c.json({ success: true, auth: c.get('auth'), available: m ? m.available !== 0 : null });
+});
+const NO_KEY = 'This key was made before keys were kept. It can be shown after the next sign-in with it.';
+/** Owner / admin: a person's key again. Agents and managers can't (agentMayDo / managerMayDo); every look is logged. */
+app.post('/api/team/:scope/:id/key', teamScope, async (c) => {
+  const m = await getMember(c.env, c.req.param('id'));
+  if (!m || (m.tenant_id || null) !== scopeTenant(c) || m.revoked_at) return fail(c, 404, 'Not found');
+  const key = await memberKey(c.env, m);
+  if (!key) return fail(c, 404, NO_KEY);
+  await audit(c.env, c.get('auth'), "Viewed a team member's key", m.name, m.tenant_id);
+  c.header('Cache-Control', 'no-store');
+  return c.json({ success: true, key, name: m.name });
+});
+/** Your own key again (any role). */
+app.post('/api/me/key', async (c) => {
+  const m = await meMember(c); if (!m) return fail(c, 400, 'You are signed in with a shared key, not a personal one.');
+  const key = await memberKey(c.env, m);
+  if (!key) return fail(c, 404, NO_KEY);
+  await audit(c.env, c.get('auth'), 'Viewed own key');
+  c.header('Cache-Control', 'no-store');
+  return c.json({ success: true, key, name: m.name });
 });
 app.post('/api/team/:scope', teamScope, async (c) => {
   const b = await c.req.json().catch(() => ({}));

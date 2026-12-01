@@ -141,10 +141,11 @@ export class BusinessHub extends DurableObject {
     const tenant = await getTenant(this.env, tenantId);
     if (!tenant || !tenant.isActive) return null;
     const DB = this.env.DB; const now = Date.now(); const nowIs = new Date(now).toISOString();
-    await DB.prepare("UPDATE campaigns SET status = 'sending', updated_at = ? WHERE tenant_id = ? AND status IN ('scheduled', 'waiting_limit', 'waiting_hours') AND start_at <= ?")
-      .bind(nowIs, tenantId, nowIs).run();
-    const { results: active } = await DB.prepare("SELECT * FROM campaigns WHERE tenant_id = ? AND status = 'sending' ORDER BY created_at").bind(tenantId).all();
-    const scheduled = (await DB.prepare("SELECT MIN(start_at) AS t FROM campaigns WHERE tenant_id = ? AND status = 'scheduled'").bind(tenantId).first())?.t;
+    const { results: active } = await DB.prepare("SELECT * FROM campaigns WHERE tenant_id = ? AND (status = 'sending' OR (status IN ('scheduled', 'waiting_limit', 'waiting_hours') AND start_at <= ?)) ORDER BY created_at").bind(tenantId, nowIs).all();
+    /** Changes the shown status only where it is different (a wake-up with nothing to do changes nothing). */
+    const show = (list, status) => { const x = list.filter((c) => c.status !== status); for (const c of x) c.status = status;
+      return x.length ? DB.prepare(`UPDATE campaigns SET status = ?, updated_at = ? WHERE id IN (${x.map(() => '?').join(',')}) AND status IN ('sending', 'scheduled', 'waiting_limit', 'waiting_hours')`).bind(status, nowIs, ...x.map((c) => c.id)).run() : null; };
+    const scheduled = (await DB.prepare("SELECT MIN(start_at) AS t FROM campaigns WHERE tenant_id = ? AND status = 'scheduled' AND start_at > ?").bind(tenantId, nowIs).first())?.t;
     const schedAt = scheduled ? Date.parse(scheduled) : null;
     const soonest = (...ts) => { const v = ts.filter((x) => x != null && Number.isFinite(x)); return v.length ? Math.min(...v) : null; };
     if (!active.length) return schedAt;
@@ -153,7 +154,7 @@ export class BusinessHub extends DurableObject {
     // Night (outside the sending hours): wait for the morning.
     const win = sendingWindow(now, sendingSettings(tenant), this.env.SITE_UTC_OFFSET);
     if (!win.open) {
-      await DB.prepare(`UPDATE campaigns SET status = 'waiting_hours', updated_at = ? WHERE id IN (${q})`).bind(nowIs, ...ids).run();
+      await show(active, 'waiting_hours');
       return soonest(win.nextOpenAt, schedAt);
     }
 
@@ -176,14 +177,17 @@ export class BusinessHub extends DurableObject {
       }
     }
 
+    if (room > 0) await show(active, 'sending');
     if (due.length) {
+      if (room <= 0) await show(active.filter((c) => due.some((r) => r.campaign_id === c.id)), 'sending');
       const byId = Object.fromEntries(active.map((c) => [c.id, c]));
       const items = {};
       for (const c of active) if (c.item_id && !(c.item_id in items)) items[c.item_id] = await getItem(this.env, tenantId, c.item_id).catch(() => null);
+      let current = null; // the campaign of the message being sent (one at a time)
       const client = new WhatsAppClient(this.env, { accessToken: await tenantAccessToken(this.env, tenant), phoneNumberId: tenant.phoneNumberId },
-        { onSent: outboundRecorder(this.env, tenant._id, 'broadcast') });
+        { onSent: outboundRecorder(this.env, tenant._id, 'broadcast', () => ({ campaignId: current })) });
       for (const rec of due) {
-        const c = byId[rec.campaign_id];
+        const c = byId[rec.campaign_id]; current = c.id;
         const r = await this.sendOne(tenant, client, c, rec, items[c.item_id] || null, since);
         if (r === 'stop') return schedAt; // paused for the whole business (payment, spam limit, template)
         if (r === 'counted') room--;
@@ -216,8 +220,9 @@ export class BusinessHub extends DurableObject {
       if (due.length) return Date.now() + 1000; // still customers who wrote today (free of the limit)
       // Daily limit used up: wait until the oldest message of the last 24 hours leaves Meta's window.
       const waiting = left.filter((x) => x.due_now).map((x) => x.campaign_id);
-      await DB.prepare(`UPDATE campaigns SET status = 'waiting_limit', updated_at = ? WHERE id IN (${waiting.map(() => '?').join(',')})`).bind(nowIs, ...waiting).run();
-      const { freesAt } = await usage(this.env, tenantId);
+      await show(active.filter((c) => waiting.includes(c.id)), 'waiting_limit');
+      await show(active.filter((c) => !waiting.includes(c.id) && left.some((x) => x.campaign_id === c.id)), 'sending'); // only retries left in these
+      const { freesAt } = await usage(this.env, tenantId, Date.now(), limit);
       return soonest(freesAt ?? Date.now() + 10 * 60000, later, schedAt);
     }
     return soonest(later, schedAt);

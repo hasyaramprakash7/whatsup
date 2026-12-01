@@ -69,6 +69,7 @@ function d1() {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE campaign_recipients (campaign_id TEXT, tenant_id TEXT, phone TEXT, name TEXT DEFAULT '', vars TEXT, status TEXT DEFAULT 'waiting', wa_message_id TEXT, error TEXT,
       attempts INTEGER DEFAULT 0, next_at TEXT, counted INTEGER DEFAULT 1, sent_at TEXT, replied_at TEXT, PRIMARY KEY (campaign_id, phone));
+    CREATE TABLE campaigns (id TEXT PRIMARY KEY, status TEXT, finished_at TEXT, updated_at TEXT);
     CREATE TABLE leads (tenant_id TEXT, phone TEXT, reach_status TEXT, capped_until TEXT);`);
   const stmt = (sql, args = []) => ({ bind: (...a) => stmt(sql, a), run: async () => { db.prepare(sql).run(...args); }, first: async () => db.prepare(sql).get(...args) ?? null, all: async () => ({ results: db.prepare(sql).all(...args) }) });
   return { db, env: { DB: { prepare: (s) => stmt(s) } } };

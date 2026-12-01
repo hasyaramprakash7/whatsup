@@ -82,12 +82,99 @@ export function sendingWindow(now, settings, offset) {
   return { open: false, nextOpenAt: next.getTime() - off };
 }
 
-/** People messaged first in the last 24 hours (Meta's rolling window) and when the next one leaves it. */
-export async function usage(env, tenantId, now = Date.now()) {
+/**
+ * People messaged first in the last 24 hours (Meta's rolling window) and when there is room again: when the oldest one
+ * leaves the window — or, above the limit (it was lowered), when enough of them have left.
+ */
+export async function usage(env, tenantId, now = Date.now(), limit = null) {
   const since = new Date(now - DAY).toISOString();
-  const r = await env.DB.prepare(`SELECT COUNT(DISTINCT phone) AS n, MIN(sent_at) AS oldest FROM campaign_recipients
-    WHERE tenant_id = ? AND counted = 1 AND sent_at >= ? AND status IN ('sent', 'delivered', 'read')`).bind(tenantId, since).first();
-  return { used: r?.n || 0, freesAt: r?.oldest ? Date.parse(r.oldest) + DAY + 60000 : null };
+  const people = `SELECT MAX(sent_at) AS t FROM campaign_recipients
+    WHERE tenant_id = ? AND counted = 1 AND sent_at >= ? AND status IN ('sent', 'delivered', 'read') GROUP BY phone`; // someone messaged twice leaves with the later one
+  const r = await env.DB.prepare(`SELECT COUNT(*) AS n, MIN(t) AS oldest FROM (${people})`).bind(tenantId, since).first();
+  const used = r?.n || 0; let t = r?.oldest || null;
+  if (limit != null && Number.isFinite(limit) && used > limit) t = (await env.DB.prepare(`${people} ORDER BY t LIMIT 1 OFFSET ?`).bind(tenantId, since, used - limit).first())?.t || t;
+  return { used, freesAt: t ? Date.parse(t) + DAY + 60000 : null };
+}
+
+// ---------- day by day: what was sent, and what is still to come ----------
+const pad = (n) => String(n).padStart(2, '0');
+/** "2026-12-01" in site time. */
+export const siteDay = (ms, offset) => new Date(ms + offsetMs(offset)).toISOString().slice(0, 10);
+/** "11:08 AM" in site time. */
+export function siteClock(ms, offset) {
+  const d = new Date(ms + offsetMs(offset)); const h = d.getUTCHours();
+  return `${h % 12 || 12}:${pad(d.getUTCMinutes())} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
+/**
+ * Each day's broadcast messages (site days, newest first): sent, reached, read, failed, first and last time, per hour.
+ * Counted from the messages themselves, so one WhatsApp held back and a later retry each stay on the day they went out.
+ */
+export async function dailyHistory(env, tenantId, { days = 14, offset = '+05:30', now = Date.now() } = {}) {
+  const off = offsetMs(offset);
+  const from = Date.parse(`${siteDay(now - (days - 1) * DAY, offset)}T00:00:00Z`) - off;
+  const shift = `${off >= 0 ? '+' : '-'}${Math.abs(off) / 60000} minutes`;
+  const { results } = await env.DB.prepare(`SELECT date(created_at, ?1) AS day, CAST(strftime('%H', created_at, ?1) AS INTEGER) AS hour, COUNT(*) AS sent,
+      SUM(status IN ('delivered', 'read')) AS reached, SUM(status = 'read') AS seen, SUM(status = 'failed') AS failed, MIN(created_at) AS a, MAX(created_at) AS b
+    FROM messages WHERE tenant_id = ?2 AND sent_by = 'broadcast' AND created_at >= ?3 GROUP BY 1, 2 ORDER BY 1 DESC, 2`)
+    .bind(shift, tenantId, new Date(from).toISOString()).all();
+  const map = new Map();
+  for (const r of results) {
+    const d = map.get(r.day) || { day: r.day, sent: 0, reached: 0, read: 0, failed: 0, first: null, last: null, hours: [] };
+    d.sent += r.sent; d.reached += r.reached; d.read += r.seen; d.failed += r.failed;
+    d.first ??= siteClock(Date.parse(r.a), offset); d.last = siteClock(Date.parse(r.b), offset);
+    d.hours.push({ hour: r.hour, sent: r.sent, failed: r.failed });
+    map.set(r.day, d);
+  }
+  return [...map.values()];
+}
+
+/** People still to be messaged in running campaigns: [{ at (ms), n }], plus how many wait in paused ones. */
+export async function waitingQueue(env, tenantId, now = Date.now()) {
+  const { results } = await env.DB.prepare(`SELECT c.id, c.status, c.start_at, k.n FROM campaigns c JOIN campaign_counts k ON k.campaign_id = c.id AND k.status = 'waiting' AND k.n > 0
+    WHERE c.tenant_id = ? AND c.status IN ('sending', 'scheduled', 'waiting_limit', 'waiting_hours', 'paused')`).bind(tenantId).all();
+  const live = results.filter((c) => c.status !== 'paused'); const queue = [];
+  const later = live.length ? (await env.DB.prepare(`SELECT campaign_id, substr(next_at, 1, 16) AS m, COUNT(*) AS n FROM campaign_recipients
+    WHERE campaign_id IN (${live.map(() => '?').join(',')}) AND status = 'waiting' AND next_at > ? GROUP BY 1, 2`).bind(...live.map((c) => c.id), new Date(now).toISOString()).all()).results : [];
+  for (const c of live) {
+    const start = Math.max(now, Date.parse(c.start_at) || now); let due = c.n;
+    for (const x of later.filter((l) => l.campaign_id === c.id)) { due -= x.n; queue.push({ at: Math.max(start, Date.parse(`${x.m}:00Z`) + 60000), n: x.n, retry: true }); }
+    if (due > 0) queue.push({ at: start, n: due });
+  }
+  return { queue, waiting: live.reduce((a, c) => a + c.n, 0), paused: results.reduce((a, c) => a + (c.status === 'paused' ? c.n : 0), 0) };
+}
+
+/** When the last 24 hours' people leave the window, by the minute: [{ t (ms), n }], oldest first. */
+export async function recentSends(env, tenantId, now = Date.now()) {
+  const { results } = await env.DB.prepare(`SELECT substr(t, 1, 16) AS m, COUNT(*) AS n FROM (SELECT MAX(sent_at) AS t FROM campaign_recipients
+    WHERE tenant_id = ? AND counted = 1 AND sent_at >= ? AND status IN ('sent', 'delivered', 'read') GROUP BY phone) GROUP BY 1 ORDER BY 1`).bind(tenantId, new Date(now - DAY).toISOString()).all();
+  return results.map((r) => ({ t: Date.parse(`${r.m}:00Z`) + 60000, n: r.n }));
+}
+
+const PLAN_RATE = 1; // people a second: what a campaign really manages (each send waits for WhatsApp)
+/** The coming days, worked out with the same rules the sender uses: [{ day, n, from, retry }]. An estimate: WhatsApp may hold some back. */
+export function planSending({ now, queue, recent, limit, settings, offset, maxDays = 60 }) {
+  const q = queue.map((x) => ({ ...x })).sort((a, b) => a.at - b.at);
+  const used = recent.map((x) => ({ ...x })); const days = new Map();
+  const endHour = { ...DEFAULT_SENDING, ...settings }.endHour;
+  let t = now;
+  for (let guard = 0; q.length && guard < 20000 && t < now + maxDays * DAY; guard++) {
+    const win = sendingWindow(t, settings, offset);
+    if (!win.open) { t = win.nextOpenAt; continue; }
+    while (used.length && used[0].t + DAY <= t) used.shift();
+    if (q[0].at > t) { t = q[0].at; continue; }
+    const room = limit - used.reduce((a, x) => a + x.n, 0);
+    if (room <= 0) { t = Math.max(t + 1000, used[0] ? used[0].t + DAY : t + DAY); continue; }
+    const day = siteDay(t, offset);
+    const close = Date.parse(`${day}T00:00:00Z`) + endHour * 3600e3 - offsetMs(offset);
+    const n = Math.min(q[0].n, room, Math.max(1, Math.floor(((close - t) / 1000) * PLAN_RATE)));
+    const d = days.get(day) || { day, n: 0, from: siteClock(t, offset), retry: 0 };
+    d.n += n; if (q[0].retry) d.retry += n; days.set(day, d);
+    t += Math.ceil(n / PLAN_RATE) * 1000;
+    used.push({ t, n });
+    q[0].n -= n; if (!q[0].n) q.shift();
+  }
+  return [...days.values()];
 }
 
 /** Days a campaign needs: today's room first, then a full limit per day. */
@@ -227,14 +314,23 @@ export async function listCampaigns(env, tenantId, { limit = 30, ids = null } = 
   const list = results.map(rowToCampaign);
   if (!list.length) return list;
   const q = list.map(() => '?').join(',');
-  const [counts, booked] = await Promise.all([
+  const live = list.filter((c) => ['sending', 'waiting_limit', 'waiting_hours'].includes(c.status)); const nowIs = nowIso();
+  const [counts, booked, retry] = await Promise.all([
     env.DB.prepare(`SELECT campaign_id, status, n, replied FROM campaign_counts WHERE campaign_id IN (${q}) AND n > 0`).bind(...list.map((c) => c._id)).all(),
     env.DB.prepare(`SELECT campaign_id, COUNT(*) AS n FROM leads WHERE +tenant_id = ? AND campaign_id IN (${q}) AND booked_at IS NOT NULL GROUP BY campaign_id`)
       .bind(tenantId, ...list.map((c) => c._id)).all(),
+    // Nobody to message now, only people WhatsApp held back: when the next of them is tried again.
+    live.length ? env.DB.prepare(`SELECT c.id, (SELECT MIN(r.next_at) FROM campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'waiting' AND r.next_at > ?1) AS at
+      FROM campaigns c WHERE c.id IN (${live.map((_, i) => `?${i + 2}`).join(',')})
+        AND NOT EXISTS (SELECT 1 FROM campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'waiting' AND r.next_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM campaign_recipients r WHERE r.campaign_id = c.id AND r.status = 'waiting' AND r.next_at <= ?1)`).bind(nowIs, ...live.map((c) => c._id)).all() : { results: [] },
   ]);
   for (const c of list) {
     const s = { total: 0, waiting: 0, sent: 0, delivered: 0, read: 0, failed: 0, capped: 0, invalid: 0, skipped: 0, cancelled: 0, replied: 0, booked: 0 };
     for (const r of counts.results.filter((x) => x.campaign_id === c._id)) { s[r.status] = (s[r.status] || 0) + r.n; s.total += r.n; s.replied += r.replied || 0; }
+    c.retryAt = retry.results.find((x) => x.id === c._id)?.at || null;
+    // A finished campaign waits for nobody: people still held back in it were not messaged.
+    if (['done', 'cancelled'].includes(c.status)) { s.capped += s.waiting; s.waiting = 0; }
     s.booked = booked.results.find((x) => x.campaign_id === c._id)?.n || 0;
     // "sent" on screen = everything WhatsApp accepted (delivered and read ones were sent too)
     s.accepted = s.sent + s.delivered + s.read;
@@ -270,23 +366,32 @@ const RANK = { sent: 1, delivered: 2, read: 3 };
  * was one, so the caller can react (pause on payment problems, opt the customer out, …).
  */
 export async function applyRecipientStatus(env, tenantId, waId, status, err) {
-  const rec = await env.DB.prepare('SELECT campaign_id, phone, status, attempts FROM campaign_recipients WHERE tenant_id = ? AND wa_message_id = ?').bind(tenantId, waId).first();
+  const rec = await env.DB.prepare('SELECT r.campaign_id, r.phone, r.status, r.attempts, c.status AS camp_status FROM campaign_recipients r LEFT JOIN campaigns c ON c.id = r.campaign_id WHERE r.tenant_id = ? AND r.wa_message_id = ?').bind(tenantId, waId).first();
   if (!rec) return null;
   const st = String(status).toLowerCase();
   if (st === 'failed') {
     const action = errorAction(err?.code);
     const text = err ? `${err.code}: ${err.error_data?.details || err.message || err.title || 'failed'}` : 'failed';
-    if (action === 'capped' && rec.attempts < 2) {
+    if (action?.startsWith('pause_') && rec.attempts < 3 && rec.camp_status !== 'cancelled') {
+      // Not this person's fault (payment, a restricted number, the template): they go on when the owner resumes the campaign.
+      await env.DB.batch([
+        env.DB.prepare("UPDATE campaign_recipients SET status = 'waiting', error = ?, next_at = NULL, sent_at = NULL, wa_message_id = NULL WHERE campaign_id = ? AND phone = ?").bind(text, rec.campaign_id, rec.phone),
+        // Straight to paused: the sender must not pick them up in between.
+        env.DB.prepare("UPDATE campaigns SET status = 'paused', paused_reason = ?, finished_at = NULL, updated_at = ? WHERE id = ? AND status IN ('done', 'sending', 'scheduled', 'waiting_limit', 'waiting_hours')").bind(action.slice(6), nowIso(), rec.campaign_id),
+      ]);
+    } else if (action === 'capped' && rec.attempts < 2 && rec.camp_status !== 'cancelled') {
       // Meta held it back for this person today: try once more after 24 hours (doesn't use today's limit).
       await env.DB.prepare(`UPDATE campaign_recipients SET status = 'waiting', error = ?, next_at = ?, sent_at = NULL, wa_message_id = NULL WHERE campaign_id = ? AND phone = ?`)
         .bind(text, new Date(Date.now() + DAY).toISOString(), rec.campaign_id, rec.phone).run();
+      // The last message was sent and the campaign counted as finished before WhatsApp held this one back: it goes on until the retry.
+      await env.DB.prepare("UPDATE campaigns SET status = 'sending', finished_at = NULL, updated_at = ? WHERE id = ? AND status = 'done'").bind(nowIso(), rec.campaign_id).run();
     } else {
       const final = action === 'capped' ? 'capped' : action === 'invalid' ? 'invalid' : action === 'opted_out' ? 'skipped' : 'failed';
       await env.DB.prepare('UPDATE campaign_recipients SET status = ?, error = ? WHERE campaign_id = ? AND phone = ?').bind(final, text, rec.campaign_id, rec.phone).run();
     }
     if (action === 'invalid') await env.DB.prepare("UPDATE leads SET reach_status = 'invalid' WHERE tenant_id = ? AND phone = ?").bind(tenantId, rec.phone).run();
     if (action === 'capped') await env.DB.prepare('UPDATE leads SET capped_until = ? WHERE tenant_id = ? AND phone = ?').bind(new Date(Date.now() + DAY).toISOString(), tenantId, rec.phone).run();
-    return { campaignId: rec.campaign_id, phone: rec.phone, action, error: text };
+    return { campaignId: rec.campaign_id, phone: rec.phone, action, error: text, paused: !!action?.startsWith('pause_') && ['sending', 'scheduled', 'waiting_limit', 'waiting_hours', 'done'].includes(rec.camp_status) && rec.attempts < 3 };
   }
   if (RANK[st] && RANK[st] > (RANK[rec.status] || 0) && ['sent', 'delivered'].includes(rec.status)) {
     await env.DB.prepare('UPDATE campaign_recipients SET status = ? WHERE campaign_id = ? AND phone = ?').bind(st, rec.campaign_id, rec.phone).run();

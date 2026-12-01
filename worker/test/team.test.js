@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { totpCode, totpOk, createMember, memberByKey, revokeMember, startTwoStep, confirmTwoStep, checkTwoStep, signSession, verifySession,
-  memberAuth, audit, recentActivity, describeAction, agentMayDo } from '../src/lib/team.js';
+  memberAuth, audit, recentActivity, describeAction, agentMayDo, managerMayDo, memberKey, getMember, listMembers } from '../src/lib/team.js';
 
 function d1Env() {
   const db = new DatabaseSync(':memory:');
@@ -58,4 +58,31 @@ test('roles: agents get the inbox only; the activity log names who did what', as
   await audit(env, { role: 'admin' }, 'Changed products', '', 't1');
   const log = await recentActivity(env, 't1');
   assert.deepEqual(log.map((x) => `${x.actor}: ${x.action}`), ['Admin key: Changed products', 'Ravi: Signed in']);
+});
+
+test('a key can be shown again: stored encrypted, never listed, gone when removed, kept for older people at sign-in', async () => {
+  const env = d1Env();
+  const { key, member } = await createMember(env, { tenantId: 't1', name: 'Ravi', role: 'agent' });
+  let row = await getMember(env, member.id);
+  assert.ok(row.key_enc && !row.key_enc.includes(key), 'not stored in plain text');
+  assert.equal(await memberKey(env, row), key);
+  const listed = JSON.stringify(await listMembers(env, 't1'));
+  assert.ok(!listed.includes(key) && !listed.includes(row.key_enc), 'the list never carries keys');
+  // added before keys were kept
+  await env.DB.prepare('UPDATE team_members SET key_enc = NULL WHERE id = ?').bind(member.id).run();
+  assert.equal(await memberKey(env, await getMember(env, member.id)), null);
+  assert.equal((await listMembers(env, 't1'))[0].hasKey, false);
+  await memberByKey(env, key);
+  assert.equal(await memberKey(env, await getMember(env, member.id)), key);
+  await revokeMember(env, member.id);
+  row = await getMember(env, member.id);
+  assert.equal(row.key_enc, null);
+  assert.equal(await memberKey(env, row), null);
+});
+
+test('who may see keys: owners everyone\'s, managers and agents only their own', () => {
+  assert.ok(!agentMayDo('POST', '/api/team/t/m1/key'));
+  assert.ok(!managerMayDo('POST', '/api/team/t/m1/key'));
+  assert.ok(agentMayDo('POST', '/api/me/key'));
+  assert.ok(managerMayDo('POST', '/api/me/key'));
 });
