@@ -9,3 +9,6 @@ worker/.staging-seed.sql
 worker/backups/*.sql
 worker/.dev.keys
 worker/.local-seed.sql
+# Secrets
+.env
+worker/staging.vars
